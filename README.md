@@ -312,5 +312,9 @@ $0.03), compared with
 (2 min 08 s on 2026-11-26, model download included; about 3.5 with the automatic re-run), down
 from 6.5 minutes per run (13 with the re-run) with v2-m3.
 
+Raw outputs: the result files behind the numbers in this README are committed unchanged in
+`evals/results-archive/` (copied from `evals/results/`, which is git-ignored), plus
+`mem0-prompt-tokens.json`, a token count of mem0's extraction prompt.
+
 Full write-up, raw numbers and every failure analysed:
 [docs/eval-report.md](docs/eval-report.md).

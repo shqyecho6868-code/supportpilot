@@ -1,0 +1,8 @@
+{
+  "date": "2026-11-28",
+  "what": "token count of mem0's ADDITIVE_EXTRACTION_PROMPT (mem0/configs/prompts.py, the installed version in uv.lock), the system prompt that LONG_TERM_MEMORY_CACHE caches",
+  "method": "client.messages.count_tokens(model='claude-haiku-5-5', messages=[{'role': 'user', 'content': ADDITIVE_EXTRACTION_PROMPT}]); the count includes a few message-framing tokens",
+  "model": "claude-haiku-5-5",
+  "chars": 33653,
+  "input_tokens": 12189
+}
