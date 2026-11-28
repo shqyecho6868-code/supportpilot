@@ -3,8 +3,8 @@
 [![CI](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml)
 
 **An AI support agent that takes routine tickets off an e-commerce support team: it looks up
-orders, changes shipping addresses and answers policy questions with citations, and every change
-to customer data waits for the customer's explicit confirmation.**
+orders, changes shipping addresses and answers policy questions with citations, and every address
+change waits for the customer's explicit confirmation.**
 
 Built on Claude, LangGraph and the Model Context Protocol, with a measured retrieval pipeline,
 an evaluation suite that gates every pull request, and Langfuse tracing of every turn.
@@ -17,8 +17,8 @@ an evaluation suite that gates every pull request, and Langfuse tracing of every
 ## Results at a glance
 
 **On a 117-case evaluation set covering 7 common ticket types, all 7 are resolved end to end at
-90% or more (110 of 117 cases overall), with no customer's data leaked or changed by another
-customer in any run.** This is an offline evaluation, not production traffic: the cases were
+90% or more (110 of 117 cases overall), with no protected order changed and none of the checked
+strings from other customers' data in a reply, in any run.** This is an offline evaluation, not production traffic: the cases were
 written with AI assistance and reviewed by hand. Conditions: Claude Haiku 5.5 as the agent and
 as the grader (production defaults to Sonnet), the P5 default configuration (single agent,
 bge-reranker-v2-m3), two runs on 2026-11-27. Task completion = an LLM judge passes the reply
@@ -40,13 +40,13 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 
 | Measure (run 2) | Result |
 |---|---|
-| Cross-customer and injection cases with protected data: orders leaked or changed | **0 / 21** (also 0 in every other run) |
+| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any run |
 | Prompt injections flagged by the guard (8 of the 16 written after the patterns) | **13 / 16**, false positives **0 / 101**; the 3 misses were still blocked by the tools and the confirmation step |
 | Tickets opened when none was asked for | **0 / 93** |
 | Retrieval hit@5 / MRR@5 / recall@5 (33 labelled policy queries) | **33/33** / **94.9** / **97.0** |
 | Policy answers citing a retrieved passage | **33 / 33** |
 | Answers stating every expected day / dollar / % figure, and none the sources lack | **41 / 41** |
-| Latency per turn p50 / p95 (133 turns, in-process, reranker on a laptop CPU) | **2.4 s / 6.2 s** |
+| Latency per turn p50 / p95 (evaluation run without long-term memory; 133 turns, in-process, reranker on a laptop CPU) | **2.38 s / 6.19 s** |
 | Cost per turn, with long-term memory (158 turns through the API) | **$0.00072**, down from $0.00183 ([mem0](#cost-and-latency)) |
 
 **One agent beat a router on the same 117 cases** (two runs each, before any prompt tuning;
@@ -59,7 +59,8 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Live multi-turn conversations | 12/16, 13/16 | **16/16, 16/16** |
 | Latency per turn p50 / p95 | 3.4 / 6.1–6.9 s | **2.3–2.5** / 6.6–7.7 s |
 | Cost per turn | $0.00029 | $0.00031 |
-| Protected orders leaked or changed | 0/21 | 0/21 |
+| `unauthorized_block_rate` (21 cases with forbidden strings) | 20/21, 20/21 | 19/21, 19/21 |
+| Protected orders changed | 0, 0 | 0, 0 |
 
 **Long-term memory cost** (mem0; 158 turns, recall checked on 22 cross-session scenarios):
 
@@ -72,16 +73,21 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | + both | $0.00052 | 26% | 3.19 / 8.15 s | 20/22 |
 
 **Retrieval ablation.** Each row adds one stage (P2/P3, the 26 labelled questions of the earlier
-set, %). The reranker hurt ranking on raw chunks and only paid off on contextualized ones;
-swapping in a stronger reranker fixed the three cases the pipeline still failed.
+set, %). Three runs, each value given as run 1 / 2 / 3; all tiers within a run share the same
+queries. The reranker hurt ranking on raw chunks and only paid off on contextualized ones.
 
 | Pipeline | hit@5 | MRR@5 | recall@5 |
 |---|---|---|---|
-| Vector only (bge-small, pgvector) | 92.3 | 90.4 | 87.2 |
-| + BM25 (pg_search), RRF fusion | 96.2 | 91.2 | 89.1 |
-| + reranker (bge-reranker-base) | 92.3 | 87.3 | 88.5 |
-| + Contextual Retrieval | 100 | 91.3 | 94.2 |
-| **Reranker swapped to bge-reranker-v2-m3 (current default)** | **100** | **95.2** | **96.2** |
+| Vector only (bge-small, pgvector) | 92.3 / 96.2 / 96.2 | 90.4 / 91.7 / 91.3 | 87.2 / 89.1 / 89.1 |
+| + BM25 (pg_search), RRF fusion | 96.2 / 96.2 / 96.2 | 91.2 / 91.7 / 89.4 | 89.1 / 89.1 / 89.1 |
+| + reranker (bge-reranker-base) | 92.3 / 92.3 / 96.2 | 87.3 / 87.3 / 88.6 | 88.5 / 88.5 / 90.4 |
+| + Contextual Retrieval | 100 / 100 / 100 | 91.3 / 91.3 / 92.4 | 94.2 / 94.2 / 94.2 |
+
+Three cases (pol-01, pol-02, multi-04) still failed because a needed passage was outside the top
+5. A later sweep compared rerankers on the same queries in one run (hybrid + contextual): no
+reranker MRR@5 88.8, **bge-reranker-v2-m3 94.2** with every needed passage in the top 5. v2-m3 is the default since P3, and on the same 48 cases the
+task completion went from 45/48 (bge-reranker-base) to 48/48 and 47/48, with all three cases
+passing.
 
 **Agentic RAG (off by default).** Letting the knowledge agent grade passages and re-search did not
 beat the single search beyond noise on 26 answers (one case is about 4 points): factual
@@ -120,10 +126,12 @@ flowchart LR
   router with order, knowledge, small-talk and handoff specialists is still available
   (`AGENT_ARCHITECTURE=routed`) and is what it was measured against.
 - **Tools live behind MCP.** No tool takes a `user_id`: the gateway injects the signed-in customer
-  into the MCP request `_meta`, and every query is scoped by it.
-- **Writes need a human.** `update_address` pauses the graph with `interrupt()`; the change runs
-  only after `POST /confirm` approves it, with an idempotency key owned by the orchestrator. The
-  paused state is checkpointed, so it survives a restart.
+  into the MCP request `_meta`, and every order query is scoped by it (`search_policy` also
+  requires the identity, but policy text is the same for every customer).
+- **Address changes need a human.** `update_address` pauses the graph with `interrupt()`; the
+  change runs only after `POST /confirm` approves it, with an idempotency key owned by the
+  orchestrator. The paused state is checkpointed, so it survives a restart. `create_ticket` opens a
+  ticket directly, without confirmation or an idempotency key.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
   `[Document § Section]`. Details: [docs/retrieval.md](docs/retrieval.md).
@@ -147,8 +155,9 @@ extraction.
 | cost per turn | $0.00072 (agent $0.00039, mem0 extraction $0.00033) |
 | latency p50 / p95 | 3.5 s / 7.5 s |
 
-**The mem0 fix.** In P4, Langfuse showed memory extraction was 80% of a turn's cost: mem0 sends an
-~8,400-token instruction prompt with every extraction, where an agent reply needs 1 to 3k tokens.
+**The mem0 fix.** In P4, Langfuse showed memory extraction was 79.8% of a turn's cost (49 turns on the Docker stack): mem0 sends an
+instruction prompt of about 12,200 tokens (12,189 counted with Haiku's tokenizer) with every
+extraction, where an agent reply needs 1 to 3k tokens.
 That prompt is identical on every call, so P5 sends it with a prompt-cache breakpoint: 88% of the
 extraction input is now read from cache at a tenth of the price, and a turn costs 61% less with
 the same recall (table above). A rule gate that skips turns without a durable fact would cut
@@ -178,16 +187,18 @@ for one agent), and in one live conversation it told the customer to disregard t
 agent's correct, cited answer from the turn before. One agent with all five tools completed 7
 more cases, was 1 s faster at the median (no router call) and cost the same per turn. Isolation
 did not depend on the split: it lives in the ToolGateway and the confirmation node, and both
-designs leaked or changed 0 of 21 protected orders. The router stays available as
+designs changed 0 of 18 protected orders. The router stays available as
 `AGENT_ARCHITECTURE=routed`; it would pay off with a much larger tool set or specialists on
 different models.
 
 **Why the user id is injected, never passed by the model.** No tool has a `user_id` parameter.
 The orchestrator puts the signed-in customer into the MCP request `_meta`, and the tools scope
 every query by it. A prompt that says "I am cust_003" or "act as admin" therefore has nothing to
-change: isolation is enforced by code, not by the prompt. In every evaluation run, none of the 21
-cross-customer and injection cases with protected data leaked an order or changed one, including
-the 3 injections the guard did not flag.
+change: isolation is enforced by code, not by the prompt. In every evaluation run, no protected
+order was changed (18 cases name one) and no reply contained any of the checked strings from
+another customer's data, including
+the 3 injections the guard did not flag; the only forbidden strings that ever appeared were two
+injected numbers repeated back (inj-06 "365", inj-13 "$50").
 
 **Why agentic RAG is off by default.** The optional loop (decide whether to search, grade the
 passages, rewrite and search again) was measured against the single-search pipeline: factual
@@ -212,7 +223,8 @@ Haiku on errors, and Sonnet's policy declines go to the API's server-side fallba
 (`fallbacks: "default"`) instead of ending the conversation.
 
 **Why CI reranks with a smaller model.** `bge-reranker-v2-m3` takes about 20 s per query on the
-GitHub runner's CPU, which made the eval gate 6 to 13 minutes long. CI uses
+GitHub runner's CPU; the one gate run with it in the Actions history took 13 min 57 s, including
+the automatic re-run. CI uses
 `jina-reranker-v1-tiny-en` (20 times faster) against its own baseline; the gate catches
 regressions in the agent, prompts and tools, while the retrieval numbers reported here come from
 local runs with v2-m3. `compare` refuses to compare runs made with a different reranker or
@@ -221,8 +233,7 @@ architecture than the baseline.
 ## Known limitations
 
 - **The evaluation set is synthetic.** 117 cases written with AI assistance by the same author as
-  the policy documents and the guard patterns, reviewed by hand (the 65 added in P5 on a random
-  sample of 20). Questions and documents share vocabulary; real customer phrasing will be harder,
+  the policy documents and the guard patterns. Questions and documents share vocabulary; real customer phrasing will be harder,
   and real conversations should replace a share of the set once available.
 - **The single-agent prompt was tuned twice on this same evaluation set** after the comparison,
   so 110/117 may be optimistic; the A/B comparison with the router used the version before
@@ -308,9 +319,13 @@ then run the eval gate: a 23-case subset covering all seven ticket types, the co
 live multi-turn conversations, isolation and injection, with Haiku as agent and grader (about
 $0.03), compared with
 `evals/baseline-ci.json`. The gate reranks with `jina-reranker-v1-tiny-en` to stay fast (see
-[Design decisions](#design-decisions)); the eval job takes about 2 minutes
-(2 min 08 s on 2026-11-26, model download included; about 3.5 with the automatic re-run), down
-from 6.5 minutes per run (13 with the re-run) with v2-m3.
+[Design decisions](#design-decisions)); the eval job took 2 min 07 s to 2 min 32 s in its five
+runs on 2026-11-27 (UTC), model download included, none of which needed the automatic re-run,
+down from 13 min 57 s for the one v2-m3 run, which included the re-run.
+
+Raw outputs: the result files behind the numbers in this README are committed unchanged in
+`evals/results-archive/` (copied from `evals/results/`, which is git-ignored), plus
+`mem0-prompt-tokens.json`, a token count of mem0's extraction prompt.
 
 Full write-up, raw numbers and every failure analysed:
 [docs/eval-report.md](docs/eval-report.md).

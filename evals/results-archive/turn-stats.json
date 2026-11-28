@@ -1,0 +1,47 @@
+{
+  "window": [
+    "2026-11-27T01:21:29+00:00",
+    "2026-11-27T01:30:30+00:00"
+  ],
+  "environment": "docker",
+  "models": [
+    "claude-haiku-5-5"
+  ],
+  "turns": 49,
+  "avg_tokens_per_turn": 16550,
+  "avg_cost_per_turn_usd": 0.001707,
+  "latency_p50_s": 5.08,
+  "latency_p95_s": 12.52,
+  "cost_share": {
+    "long_term_memory.extract": {
+      "calls": 47,
+      "tokens": 651371,
+      "cost": 0.06673630000000003,
+      "share": 0.798
+    },
+    "knowledge_agent": {
+      "calls": 24,
+      "tokens": 41131,
+      "cost": 0.0065178999970000005,
+      "share": 0.078
+    },
+    "order_agent": {
+      "calls": 27,
+      "tokens": 70562,
+      "cost": 0.00504775,
+      "share": 0.06
+    },
+    "classify_intent": {
+      "calls": 49,
+      "tokens": 39934,
+      "cost": 0.004315,
+      "share": 0.052
+    },
+    "chitchat": {
+      "calls": 8,
+      "tokens": 7936,
+      "cost": 0.0010392,
+      "share": 0.012
+    }
+  }
+}
