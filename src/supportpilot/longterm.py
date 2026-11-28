@@ -14,7 +14,7 @@ and embedded with the same local bge-small model as the knowledge base.
   carry a durable fact -- the customer states one (membership, an address, a preference, a
   problem with something they bought), or the turn changed data or opened a ticket. Most turns
   are policy questions and lookups, which mem0 would read and then discard.
-* cache (``LONG_TERM_MEMORY_CACHE=true``, the default): mem0's ~8k-token extraction prompt is the
+* cache (``LONG_TERM_MEMORY_CACHE=true``, the default): mem0's ~12k-token extraction prompt is the
   same on every call, so it is sent with a prompt-cache breakpoint and later calls read it at a
   tenth of the input price.
 

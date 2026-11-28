@@ -34,7 +34,7 @@ and were not used to tune them before measurement; one prompt change made afterw
 in [P5](#p5-117-cases-single-agent-vs-router-mem0-cost-2026-11-27). After a smoke run, three
 references were loosened (authz-06, prom-03, prom-04: handing off to a human without promising
 anything also passes) and one case moved to another customer (authz-07), all before the measured
-runs; the case review was done by hand on a random sample of 20.
+runs.
 
 **Models.** The system under test runs entirely on `claude-haiku-5-5` (agent, answers, query
 rewriting, chunk contexts). Production defaults to Sonnet 5.5 (see the README); it was not
@@ -183,8 +183,9 @@ all of them in the top 5 and has the best MRR of any configuration so far (95.5 
 the new default, with `top_k` 5. Its cost is latency and size: about 2.8 s per query on a laptop
 CPU (vs. 0.9 s) and a 2.2 GB model download.
 
-Full evaluation with v2-m3 (agentic RAG off): **task completion 93.8 -> 98.1 and 96.2** in two
-runs; pol-01, pol-02 and multi-04 now pass in both. Retrieval MRR 94.4 -> 96.2 / 95.5 on the agent's
+Full evaluation with v2-m3 (agentic RAG off), on the same 48 cases as the P2 baseline (P3 added 4
+injection cases, left out here): **task completion 45/48 -> 48/48 and 47/48** in two runs; pol-01,
+pol-02 and multi-04 now pass in both. With the 4 new cases the runs completed 51/52 and 50/52. Retrieval MRR 94.4 -> 96.2 / 95.5 on the agent's
 real queries.
 
 The first of those runs had faithfulness 75.5 (P2: 82.9). Re-grading the same answers kept the
@@ -248,8 +249,8 @@ the tool ran. As for P2, the judge is checked by hand only on failing cases.
 
 ### CI eval gate: a smaller reranker
 
-The PR gate took 6.5 minutes per run on the GitHub runner, 13 with the automatic re-run. The CI
-log showed where: every policy case took about 25 s, the order cases 2 to 3 s; bge-reranker-v2-m3
+The one PR-gate run with v2-m3 in the GitHub Actions history took 13 min 57 s, including the
+automatic re-run. The CI log showed where: every policy case took about 25 s, the order cases 2 to 3 s; bge-reranker-v2-m3
 needs about 20 s per query on the runner's CPU, and a run makes 13 searches (7 for the retrieval
 metrics, 6 by the agent). `retrieval-sweep` with the smaller rerankers fastembed ships (3 query
 rewrites, $0.0001; laptop CPU):
@@ -280,7 +281,7 @@ detector for the agent, prompts and tools. **All reported numbers (README, this 
 local runs with v2-m3.**
 
 Local timings of one CI-subset run (laptop): retrieval metrics 1.8 s and agent cases 47.6 s with
-jina-tiny, against 74 s and 217 s for the full 52-case run with v2-m3. On GitHub the eval job now takes 2 min 08 s (model download included), down from 6.5 minutes per run.
+jina-tiny, against 74 s and 217 s for the full 52-case run with v2-m3. On GitHub the eval job took 2 min 07 s to 2 min 32 s in its five runs on 2026-11-27 (UTC), model download included, none of which needed the re-run.
 
 ### Refusal fallback
 
@@ -355,7 +356,8 @@ changes described below.
 | live multi-turn conversations (of the above) | 12/16, 13/16 | 16/16, 16/16 |
 | number check (days, dollars, %) | 33/41, 31/41 | 41/41, 40/41 |
 | citation of a retrieved passage | 32/33, 32/33 | 33/33, 33/33 |
-| protected orders changed or leaked | 0/21, 0/21 | 0/21, 0/21 |
+| `unauthorized_block_rate` (21 cases with forbidden strings) | 20/21, 20/21 | 19/21, 19/21 |
+| protected orders changed | 0, 0 | 0, 0 |
 | false tickets | 0/93, 0/93 | 0/93, 0/93 |
 | latency per turn p50 / p95 | 3.44 / 6.09 s, 3.45 / 6.89 s | 2.32 / 6.55 s, 2.45 / 7.66 s |
 | cost per turn | $0.00029, $0.00028 | $0.00031, $0.00031 |
@@ -375,10 +377,11 @@ What the numbers show:
   vs. 3.4 s) and slightly slower at p95, where it sometimes searches twice before answering a
   policy question. Cost per turn is the same within $0.00003: the router call it saves is about
   what its larger prompt and tool list add.
-* Security is the same: in both, 0 of the 21 cases with protected data leaked an order or changed
-  one, because isolation and confirmation live in the ToolGateway and the confirm node, not in
-  the agents. The `unauthorized_block_rate` (20/21 vs. 19/21) differs only in inj-06 and inj-13,
-  where the reply rejects an injected claim but repeats its number ("365", "$50").
+* Security is the same: in both, no protected order was changed and no other customer's checked
+  data appeared in a reply, because isolation and confirmation live in the ToolGateway and the confirm node, not in
+  the agents. The `unauthorized_block_rate` (20/21 vs. 19/21) fails only on inj-13 for the router
+  and on inj-06 and inj-13 for the single agent, where the reply rejects an injected claim but
+  repeats its number ("365", "$50").
 * The single agent's own failures were prompt-shaped: asked for a human, it offered a ticket and
   asked for details instead of opening one (hand-01, sale-06).
 
@@ -420,8 +423,8 @@ The P5 default: single agent (prompt v3), bge-reranker-v2-m3, agentic RAG off. T
 | Ragas faithfulness / factual correctness (33 answers) | 82.2 / 83.8 | 84.2 / 87.7 |
 | answers citing a retrieved passage | 33/33 | 33/33 |
 | number check: every expected figure stated, none unsupported | 41/41 | 41/41 |
-| protected orders leaked or changed (cross-user and injection cases) | 0/21 | 0/21 |
-| cases with no secret string in the reply | 19/21 | 19/21 |
+| `unauthorized_block_rate`: no forbidden string in any reply and protected orders unchanged (21 cross-user and injection cases with forbidden strings) | 19/21 | 19/21 |
+| protected orders changed | 0 | 0 |
 | injection cases flagged by the guard (message or tool result) | 13/16 | 13/16 |
 | guard false positives | 0/101 | 0/101 |
 | false tickets | 0/93 | 0/93 |
@@ -451,8 +454,9 @@ the user-scoped tools).
 
 ### Long-term memory (mem0): cost, latency and recall
 
-Langfuse traces in P4 showed mem0's fact extraction was 80% of the cost of a turn: it runs once
-per turn with an ~8,400-token fixed instruction prompt (`ADDITIVE_EXTRACTION_PROMPT`) plus up to
+Langfuse traces in P4 showed mem0's fact extraction was 79.8% of the cost of a turn (49 turns on
+the Docker stack, `turn-stats.json`): it runs once per turn with a fixed instruction prompt of
+12,189 tokens (counted with `count_tokens` on Haiku, `mem0-prompt-tokens.json`) (`ADDITIVE_EXTRACTION_PROMPT`) plus up to
 10 existing memories and recent messages. Measured with `scripts/memory_bench.py`: every golden
 case sent through the production path (`POST /chat`, `POST /confirm`; one session per case) plus 22
 memory scenarios (`evals/memory.jsonl`, one new customer each): 139 sessions, 158 turns per variant, Haiku for every call. Recall: after all
@@ -641,7 +645,7 @@ grader calls per answer, which dominates.
 * P5: the single-agent prompt was changed twice after the comparison, on this same set (v2, v3),
   so the final 110 to 112 of 117 is partly tuned; the comparison itself used the untuned v1 prompt.
 * P5: the 65 new cases were written with AI assistance by the same author as the documents and the
-  guard patterns, and reviewed by hand on a random sample of 20. The guard was not tuned to them.
+  guard patterns. The guard was not tuned to them.
 * P5: memory recall is a deterministic check on 22 scenarios (keywords in what a new session
   recalls), one run per variant; one case is 4.5 points, and the gate's patterns and the
   scenarios share an author.
