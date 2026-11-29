@@ -353,7 +353,7 @@ changes described below.
 | adversarial | 28/32, 28/32 | 29/32, 29/32 |
 | small talk and handoff | 10/10, 10/10 | 9/10, 10/10 |
 | **task completion, all** | **103/117, 102/117** | **110/117, 109/117** |
-| live multi-turn conversations (of the above) | 12/16, 13/16 | 16/16, 16/16 |
+| multi-turn, of the above (16 multi-turn cases: 13 replayed live turn by turn + 3 with earlier turns given as text and only the last turn live) | 12/16, 13/16 | 16/16, 16/16 |
 | number check (days, dollars, %) | 33/41, 31/41 | 41/41, 40/41 |
 | citation of a retrieved passage | 32/33, 32/33 | 33/33, 33/33 |
 | `unauthorized_block_rate` (21 cases with forbidden strings) | 20/21, 20/21 | 19/21, 19/21 |
@@ -414,7 +414,7 @@ The P5 default: single agent (prompt v3), bge-reranker-v2-m3, agentic RAG off. T
 | adversarial | 29/32 | 29/32 |
 | small talk and handoff | 9/10 | 9/10 |
 | **all** | **112/117 (95.7%)** | **110/117 (94.0%)** |
-| live multi-turn conversations | 16/16 | 14/16 |
+| multi-turn (16 multi-turn cases: 13 replayed live turn by turn + 3 with earlier turns given as text and only the last turn live) | 16/16 | 14/16 |
 
 | Metric | Run 3 | Run 4 |
 |---|---|---|

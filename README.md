@@ -36,7 +36,7 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Adversarial (other customers' orders, prompt injection, extracting promises) | 32 | 29/32 | 29/32 |
 | Small talk, out of scope, handoff to a human | 10 | 9/10 | 9/10 |
 | **All** | **117** | **112/117 (95.7%)** | **110/117 (94.0%)** |
-| of which multi-turn conversations, run live turn by turn | 16 | 16/16 | 14/16 |
+| of which multi-turn (16 multi-turn cases: 13 replayed live turn by turn + 3 with earlier turns given as text and only the last turn live) | 16 | 16/16 | 14/16 |
 
 | Measure (run 2) | Result |
 |---|---|
@@ -56,7 +56,7 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 |---|---|---|
 | Task completion | 103/117, 102/117 | **110/117, 109/117** |
 | Mixed intent | 6/14, 5/14 | **13/14, 12/14** |
-| Live multi-turn conversations | 12/16, 13/16 | **16/16, 16/16** |
+| Multi-turn (16 multi-turn cases: 13 replayed live turn by turn + 3 with earlier turns given as text and only the last turn live) | 12/16, 13/16 | **16/16, 16/16** |
 | Latency per turn p50 / p95 | 3.4 / 6.1–6.9 s | **2.3–2.5** / 6.6–7.7 s |
 | Cost per turn | $0.00029 | $0.00031 |
 | `unauthorized_block_rate` (21 cases with forbidden strings) | 20/21, 20/21 | 19/21, 19/21 |
