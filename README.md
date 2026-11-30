@@ -252,7 +252,8 @@ architecture than the baseline.
 
 ## Quickstart
 
-Requirements: Docker, and an Anthropic API key.
+Requirements: Docker, [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 if needed), and an
+Anthropic API key. The test suite needs no API key (see [Development](#development)).
 
 ```bash
 cp .env.example .env              # set ANTHROPIC_API_KEY; Langfuse keys are optional
@@ -291,6 +292,32 @@ uv run python scripts/ingest_kb.py            # index the policies (chunk contex
 uv run supportpilot                           # API on :8000
 uv run pytest                                 # offline suite: deterministic rule-based LLM stand-in
 uv run pytest -m live                         # the same scenarios against real Claude
+```
+
+`uv run pytest` runs 155 tests against the real Postgres and Redis containers with a
+deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
+`-m live` calls Claude.
+
+### Project layout
+
+```text
+src/supportpilot/
+  api/          FastAPI app: POST /chat (SSE), POST /confirm, GET /health
+  graph/        LangGraph state, nodes and prompts (single agent, or router + specialists)
+  mcp_server/   MCP tools; the customer's identity comes from the request _meta, never from arguments
+  tools.py      ToolGateway: the only place tools run; injects identity and idempotency keys
+  llm/          AnthropicLLM (retries, timeout, fallback), RuleBasedLLM (offline test double), usage metering
+  kb/           policy chunking, Contextual Retrieval, embeddings, hybrid Retriever
+  guard.py      prompt-injection scan of messages, tool results and memories
+  memory.py     short-term memory (Redis); longterm.py: long-term memory (mem0)
+  observability.py  Langfuse tracing (no-op without keys)
+  evals/        eval runner, metrics and judges (supportpilot-eval)
+kb/policies/    policy documents (source of truth); kb/contexts.json: cached chunk contexts
+evals/          golden.jsonl (117 cases), memory.jsonl, baselines, CI subset, results-archive/
+db/init/        schema and seed SQL (mock customers and orders)
+scripts/        chat client, KB ingestion, DB reset, memory benchmark, turn stats, demo recorder
+tests/          pytest suite
+docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 ```
 
 ### API
