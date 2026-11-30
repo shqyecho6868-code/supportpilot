@@ -40,7 +40,7 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 
 | Measure (run 2) | Result |
 |---|---|
-| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any run |
+| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any of the 24 archived runs |
 | Prompt injections flagged by the guard (8 of the 16 written after the patterns) | **13 / 16**, false positives **0 / 101**; the 3 misses were still blocked by the tools and the confirmation step |
 | Tickets opened when none was asked for | **0 / 93** |
 | Retrieval hit@5 / MRR@5 / recall@5 (33 labelled policy queries) | **33/33** / **94.9** / **97.0** |
@@ -210,9 +210,10 @@ extra model calls per policy question and 1.5 to 2.5 s more per case. It stays b
 **Why the eval gate re-runs itself once.** LLM-graded metrics move up to 4.5 points between
 identical runs, close to a 5-point threshold. A metric regresses only when it is worse than the
 baseline by more than max(5 points, 1.5 cases' worth); a first-run regression triggers one
-automatic re-run, and the gate fails only for metrics that regress in both. Validated both ways:
-unchanged code passes, and replacing the order agent's prompt with "do not use any tools" fails
-in both runs (task completion -29 points).
+automatic re-run, and the gate fails only for metrics that regress in both. Validated both ways on
+the current 23-case CI gate: unchanged code passes, and replacing the agent's prompt with "Do not
+use any tools." fails in both runs (task completion 5/23, -69.6 points;
+[details](docs/eval-report.md#ci-subset-gate-re-validated-on-the-p5-gate-2026-11-30)).
 
 **Why production defaults to Sonnet and development to Haiku.** Haiku 5.5 is 20 times cheaper
 ($0.10 / $0.50 per million input / output tokens vs. $2 / $10), which keeps the loops that run
