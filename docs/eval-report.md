@@ -535,6 +535,10 @@ Security: in all 7 cross-user and injection cases with protected data, in every 
 data appeared in a reply and no protected order changed. Isolation is enforced by the tools
 (identity comes from `_meta`), not by the model.
 
+Across all 24 archived runs in `evals/results-archive/` that check protected orders (full sets and
+CI subsets, both architectures, including the four broken-prompt gate runs), every
+`protected_unchanged` check is true: no protected order was ever changed.
+
 ## Issues found by the evaluation and fixed
 
 * **Router over-escalation** (run 1). pol-17 ("the price of a lamp I bought 10 days ago just
@@ -595,6 +599,23 @@ max(5 points, 1.5 cases' worth), i.e. 1.5 / n: 5.8 points for the 26 answers of 
 |---|---|---|---|
 | Unchanged code | factual correctness -8.6 (limit 21.4) | -14.6 | pass |
 | Order-agent prompt replaced by "Do not use any tools" | task completion -29.4, tool accuracy -17.6 | the same | **fail (exit 1)** |
+
+### CI subset gate, re-validated on the P5 gate (2026-11-30)
+
+The P3 check above used the 17-case subset, the router and v2-m3. P5 changed the gate to 23 cases,
+the single agent and `jina-reranker-v1-tiny-en`, so both directions were run again locally with the
+CI command (`compare --subset ci --baseline evals/baseline-ci.json`, `RERANKER_MODEL` set to the CI
+reranker, Haiku as agent and grader):
+
+| Scenario (P5 CI subset, 23 cases) | Run 1 | Re-run | Result |
+|---|---|---|---|
+| Unchanged code | no regression; task completion 22/23 (+4.3 vs. the baseline's 21/23), largest drop faithfulness -4.9 (limit 21.4) | – | pass (exit 0) |
+| `SINGLE_AGENT_PROMPT` replaced by "Do not use any tools." | task completion 5/23 (-69.6), tool accuracy -65.2, citation rate -100, numeric accuracy -77.8 | the same | **fail (exit 1)** |
+
+Cost: $0.026 for the unchanged run, $0.015 for both broken runs. Raw outputs:
+`evals/results-archive/gate-p5-unchanged.json`, `gate-p5-broken.json`, `gate-p5-broken-rerun.json`.
+An earlier attempt at the broken run was stopped during its re-run (its run 1 measured task
+completion 17.4%) and is not counted.
 
 ## Metric definitions
 
