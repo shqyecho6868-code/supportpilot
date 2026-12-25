@@ -52,6 +52,8 @@ Real services, Haiku 5.5, a synthetic voice (macOS) in a quiet "room", three tur
 ## Limits
 
 - Tested with synthetic voices only. Accents, noise and bad microphones are not.
+- If Redis loses part of a reply's events while it is read aloud, the audio stops early without saying so. A
+  source whose name contains a full stop may be read out. The text is right in both cases.
 - English only. The voice is one of the few that work in the Singapore region.
 - Recordings go to Alibaba Cloud. A real shop would have to tell its customers.
 - No page: a browser would need a few lines for the microphone. `scripts/voice.py` shows both directions.

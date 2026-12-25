@@ -102,7 +102,10 @@ async def ask(client: httpx.AsyncClient, text: str, session: str, out: Path) -> 
                     print(f"\n[error] {data['message']}")
     print(f"\n[reply complete after {time.monotonic() - started:.1f} s]")
     if speaking:
-        await speaking
+        try:
+            await speaking
+        except httpx.HTTPError:
+            print("[the speech broke off; the text above is complete]")
 
 
 async def talk(url: str, user: str, session: str, audio: bytes, out: Path) -> None:

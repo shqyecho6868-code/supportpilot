@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import logging
 import secrets
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -580,6 +581,10 @@ def create_app(
         async def events() -> AsyncIterator[SseEvent]:
             try:
                 async for item in ctx.events.follow(thread_id, turn["session_id"], after):
+                    if item["event"] == "confirmation_required":
+                        # Perhaps answered since then: say how it stands now, not what was asked.
+                        event, data = await outcome_of(ctx, user_id, turn["session_id"], thread_id)
+                        item = {**item, "event": event, "data": json.dumps(data)}
                     yield item
             except StreamLost:
                 event, data = await outcome_of(ctx, user_id, turn["session_id"], thread_id)
@@ -597,6 +602,8 @@ def create_app(
         """The reply of a turn, read aloud (MP3) sentence by sentence while it is being written."""
         if ctx.speech is None:
             raise HTTPException(503, "Speech is not available")
+        if await seconds_to_wait(ctx.redis, f"speech-out:{user_id}", ctx.settings.rate_limit_per_minute):
+            raise HTTPException(429, "Too many replies read aloud. Please wait a minute.")
         audio = ctx.speech.speak(spoken_sentences(await events_of(ctx, user_id, thread_id)))
         try:
             first = await anext(audio, b"")  # before the headers are sent, an error can still be reported
@@ -1009,13 +1016,15 @@ class BadRecording(Exception):
 
 async def _recording(ws: WebSocket, max_seconds: float) -> AsyncIterator[bytes]:
     """The audio of one recording, up to the client's stop."""
-    size = 0
+    size, started = 0, time.monotonic()
     while True:
         try:
             async with asyncio.timeout(10):
                 message = await ws.receive()
         except TimeoutError:
             raise BadRecording("No audio arrived for 10 seconds.") from None
+        if time.monotonic() - started > max_seconds + 10:  # audio that trickles in keeps the provider waiting
+            raise BadRecording(f"A recording can last {max_seconds:.0f} seconds.")
         if message["type"] == "websocket.disconnect":
             raise WebSocketDisconnect(message.get("code") or 1005)
         if (chunk := message.get("bytes")) is None:

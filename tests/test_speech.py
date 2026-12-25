@@ -7,9 +7,13 @@ from contextlib import asynccontextmanager
 import pytest
 import websockets
 
+from supportpilot.api.app import BadRecording
+from supportpilot.api.app import _recording as _recording_of
 from supportpilot.speech import Speech, SpeechError, Transcript, spoken_sentences
-from tests.conftest import ALICE, BOB, bearer, chat
+from tests.conftest import ALICE, BOB, bearer, chat, confirm, parse_sse
 from tests.test_restart import Server, _free_port
+
+FRANK = "cust_006"
 
 
 class Provider:
@@ -164,6 +168,43 @@ async def test_reply_as_audio(make_client, provider):
     provider.mode = "refuse"
     failed = await client.get(url, headers=bearer(ALICE))
     assert failed.status_code == 502 and "used up" not in failed.text
+
+
+async def test_answered_question_is_not_read_aloud_again(make_client, provider):
+    client, _ = await make_client(dashscope_api_key="k", speech_url=provider.url, agent_architecture="single")
+    question = (await chat(client, FRANK, "Please refund ORD-6001", session_id="s"))["confirmation"]
+    url = f"/chat/{question['thread_id']}"
+    assert "Please confirm" in (await client.get(f"{url}/speech", headers=bearer(FRANK))).text
+    reply = (await confirm(client, FRANK, question["thread_id"], "approve")).json()["reply"]
+    assert (await client.get(f"{url}/speech", headers=bearer(FRANK))).text == reply
+    events = parse_sse((await client.get(f"{url}/events", headers=bearer(FRANK))).text)
+    assert "confirmation_required" not in [n for n, _ in events]
+
+
+async def test_reading_aloud_is_limited(make_client, provider):
+    client, _ = await make_client(
+        dashscope_api_key="k",
+        speech_url=provider.url,
+        rate_limit_per_minute=1000,
+        agent_architecture="single",
+    )
+    turn = await chat(client, ALICE, "Where is ORD-1002?", session_id="s")
+    client._transport.app.state.ctx.settings.rate_limit_per_minute = 1
+    url = f"/chat/{turn['meta']['thread_id']}/speech"
+    codes = [(await client.get(url, headers=bearer(ALICE))).status_code for _ in range(3)]
+    assert codes.count(429) >= 1 and codes[0] == 200
+
+
+async def test_audio_that_trickles_in_is_cut_off(monkeypatch):
+    class Socket:
+        async def receive(self):
+            clock[0] += 5
+            return {"type": "websocket.receive", "bytes": b"x"}
+
+    clock = [0.0]
+    monkeypatch.setattr("supportpilot.api.app.time.monotonic", lambda: clock[0])
+    with pytest.raises(BadRecording):
+        await _all(_recording_of(Socket(), 2))
 
 
 async def test_without_a_key_there_is_no_speech(client):
