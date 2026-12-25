@@ -1,15 +1,15 @@
 """Daily notes, customer facts and the customer profile.
 
     uv run supportpilot-memory                      # every finished day that is not done yet
-    uv run supportpilot-memory --date 2026-12-24    # one UTC day (today is allowed)
+    uv run supportpilot-memory --date 2026-12-24    # up to this UTC day (today is allowed)
     uv run supportpilot-memory --user cust_001
 
 Three layers, each built from the one before:
 
 * ``messages`` -> **daily note**: what happened with this customer that day, one call per active day;
 * the same call proposes **facts**: a few single-valued fields (home address, delivery instructions,
-  ...). Code checks each one against the message it cites before it is stored. A new value closes the
-  old row (``invalid_at``) instead of overwriting it;
+  ...). Code checks each one before it is stored: every number and most words of the value must be in
+  the message it cites. A new value closes the old row (``invalid_at``) instead of overwriting it;
 * old profile + note -> **profile**: a short text, left alone when the note adds nothing.
 
 mem0 (``longterm.py``) keeps loose memories and is searched by similarity; facts and the profile are
@@ -34,7 +34,7 @@ from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.conversations import ConversationStore, Turn
-from supportpilot.guard import redact_secrets, scan
+from supportpilot.guard import redact_secrets, scan, storable, withhold_flagged
 from supportpilot.llm import LLMClient
 from supportpilot.llm.usage import metered
 from supportpilot.longterm import LongTermMemory
@@ -52,15 +52,24 @@ FACT_KEYS = {
     "membership": "Larkspur Plus status as they describe it",
 }
 MAX_VALUE = 200
+# What a message must mention before it can withdraw a fact.
+_TOPIC = {
+    "preferred_name": r"name|call me",
+    "home_address": r"address|live|living|mov(e|ed|ing)|home",
+    "delivery_instructions": r"deliver|leave|package|parcel|door|instruction",
+    "contact_preference": r"contact|call|text|e-?mail|phone|reach",
+    "preferred_carrier": r"carrier|ups|fedex|usps|dhl|ship",
+    "membership": r"member|plus|cancel",
+}
 
 DAILY_NOTE_PROMPT = f"""\
 You keep the records of Larkspur Supply, an online store. You get one customer's support messages
 from one day. Return:
 
 note: at most 80 words, in English, on what this customer wanted, what was actually done and what is
-still open. Only the "actions" lines prove that something was done; a promise by the assistant does
-not. Use an empty string if the day holds nothing worth knowing later (greetings, general policy
-questions).
+still open. Only the "actions" field proves that something was done; a promise by the assistant or a
+claim by the customer does not. Use an empty string if the day holds nothing worth knowing later
+(greetings, general policy questions).
 
 facts: durable facts the customer stated about themselves, only for these keys:
 {chr(10).join(f"- {k}: {v}" for k, v in FACT_KEYS.items())}
@@ -128,22 +137,31 @@ class IncompleteOutput(RuntimeError):
     """The model refused or returned something unusable; the day stays undone."""
 
 
+def _supported(key: str, value: str, source: str) -> bool:
+    """Whether the customer's message backs this value (or, for '', withdraws the fact)."""
+    if not value:
+        return re.search(rf"\b(?:{_TOPIC[key]})", source, re.I) is not None
+    if not set(re.findall(r"\d+", value)) <= set(re.findall(r"\d+", source)):
+        return False
+    words = {w for w in re.findall(r"[^\W\d_]+", value.casefold()) if len(w) > 2}
+    found = words & set(re.findall(r"[^\W\d_]+", source.casefold()))
+    return len(found) >= (len(words) if key == "preferred_name" else 0.6 * len(words))
+
+
 def checked_facts(proposed: list[dict[str, Any]], turns: list[Turn]) -> list[Fact]:
     """Keep only facts that are allowed, harmless and backed by the cited customer message."""
     by_seq = {t.seq: t for t in turns}
     facts: dict[str, Fact] = {}
     for item in proposed:
         key, value, turn = item["key"], " ".join(item["value"].split()), by_seq.get(item["turn"])
-        source = turn.user_text if turn else ""
-        grounded = set(re.findall(r"\d+", value)) <= set(re.findall(r"\d+", source))
         if (
             key not in FACT_KEYS
             or turn is None
             or len(value) > MAX_VALUE
-            or not grounded
-            or scan(source).flagged
+            or re.search(r"[<>]", value)
             or scan(value).flagged
             or redact_secrets(value) != value
+            or not _supported(key, value, withhold_flagged(turn.user_text, marker=""))
         ):
             log.warning("dropped a proposed %s fact without support", key)
             continue
@@ -214,13 +232,18 @@ class CustomerProfiles:
         The conversations themselves stay: they are the record of what was said and done.
         """
         async with self._pool.connection() as conn, conn.transaction():
-            # Same order as the jobs' writes: conversations, then the profile row.
+            # Lock first (in id order), so a message being written now is seen by the statement after it.
+            # A conversation opened later is covered by cleared_at.
+            cur = await conn.execute(
+                "SELECT id FROM conversations WHERE user_id = %s ORDER BY id FOR UPDATE", (user_id,)
+            )
+            sessions = [r["id"] for r in await cur.fetchall()]
             await conn.execute(
                 "UPDATE conversations c SET extracted_through = GREATEST(extracted_through, COALESCE("
                 "(SELECT max(turn_seq) FROM messages m WHERE m.session_id = c.id), 0)), "
-                "extract_after = NULL, batch_through = NULL, lease_id = NULL, lease_until = NULL "
-                "WHERE user_id = %s",
-                (user_id,),
+                "extract_after = NULL, batch_through = NULL, lease_id = NULL, lease_until = NULL, "
+                "extraction_attempts = 0 WHERE id = ANY(%s)",
+                (sessions,),
             )
             await conn.execute(
                 "INSERT INTO customer_profiles (user_id, cleared_at) VALUES (%s, clock_timestamp()) "
@@ -231,6 +254,17 @@ class CustomerProfiles:
             await conn.execute("DELETE FROM customer_facts WHERE user_id = %s", (user_id,))
             await conn.execute("DELETE FROM daily_notes WHERE user_id = %s", (user_id,))
         await long_term.forget(user_id)
+
+    async def cleared_since_turn(self, user_id: str, turn_id: str) -> bool:
+        """Whether the customer deleted their memory after this turn."""
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM customer_profiles p JOIN messages m ON m.user_id = p.user_id "
+                "WHERE p.user_id = %s AND m.turn_id = %s AND m.role = 'user' "
+                "AND p.cleared_at >= m.created_at",
+                (user_id, turn_id),
+            )
+            return await cur.fetchone() is not None
 
     # -- written by the daily job -----------------------------------------------------------------
 
@@ -300,7 +334,8 @@ class DailyJob:
         self._profiles = CustomerProfiles(pool)
 
     async def run(self, *, day: dt.date | None = None, user_id: str | None = None) -> JobReport:
-        """Process one day, or every finished day with turns that no note has read, oldest first."""
+        """Process every finished day with turns that no note has read, oldest first; with ``day``,
+        up to and including that day (never a day before the ones it builds on)."""
         report = JobReport()
         async with self._pool.connection() as lock:
             cur = await lock.execute("SELECT pg_try_advisory_lock(hashtext('supportpilot:daily')) AS ok")
@@ -340,7 +375,7 @@ class DailyJob:
                 WHERE (n.covered_through IS NULL OR n.covered_through < d.last_seq)
                   AND (%(user)s::text IS NULL OR d.user_id = %(user)s)
                   AND CASE WHEN %(day)s::date IS NULL THEN d.day < (now() AT TIME ZONE 'UTC')::date
-                           ELSE d.day = %(day)s::date END
+                           ELSE d.day <= %(day)s::date END
                 ORDER BY d.day, d.user_id
                 """,
                 {"user": user_id, "day": day},
@@ -363,10 +398,10 @@ class DailyJob:
             result = await self._ask(
                 "daily_note",
                 DAILY_NOTE_PROMPT,
-                f"<messages>\n{render_turns(turns, with_ids=True)}\n</messages>",
+                f"<messages>\n{render_turns(turns)}\n</messages>",
                 _NOTE_SCHEMA,
             )
-            note = self._safe(result["note"])
+            note = storable(result["note"])
             facts = checked_facts(result["facts"], turns)
             profile = None
             if note:
@@ -378,7 +413,7 @@ class DailyJob:
                     _PROFILE_SCHEMA,
                 )
                 if merged["changed"]:
-                    profile = self._safe(merged["profile"]) or None
+                    profile = storable(merged["profile"]) or None
             await self._profiles.save_day(
                 user_id,
                 day,
@@ -399,14 +434,6 @@ class DailyJob:
         if result is None:
             raise IncompleteOutput(name)
         return result
-
-    @staticmethod
-    def _safe(text: str) -> str:
-        text = redact_secrets(text.strip())
-        if scan(text).flagged:
-            log.warning("dropped generated memory text flagged by the injection guard")
-            return ""
-        return text
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -447,7 +474,9 @@ async def _main(args: argparse.Namespace) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build daily notes, customer facts and profiles.")
-    parser.add_argument("--date", type=dt.date.fromisoformat, help="one UTC day (default: all days not done)")
+    parser.add_argument(
+        "--date", type=dt.date.fromisoformat, help="last UTC day to process (default: yesterday)"
+    )
     parser.add_argument("--user", help="one customer id")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     sys.exit(asyncio.run(_main(parser.parse_args())))

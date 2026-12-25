@@ -9,7 +9,10 @@ conversation's ``extracted_through`` position. Any number of API instances can r
 * The claim pins the batch (``batch_through``). If the worker dies, the lease expires and the same
   batch is claimed again. Memories carry the batch id, so if they were already written the retry only
   moves the position.
-* A failure is retried with backoff and never dropped.
+* A failure is retried with backoff, for as long as it takes. A crash backs off too: every claim
+  counts as an attempt and later leases are longer. Only a batch the model keeps answering unusably
+  (``MAX_UNUSABLE``) is parked with an error in the log, because each of those attempts costs money;
+  the next message in that conversation makes it due again.
 
 mem0 and our tables commit separately, so this is at-least-once plus that check, not a distributed
 transaction: a mem0 call that outlives its lease could still be repeated.
@@ -21,14 +24,17 @@ import logging
 import uuid
 from dataclasses import dataclass
 
+from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.conversations import ConversationStore, Turn
 from supportpilot.llm.usage import metered
-from supportpilot.longterm import LongTermMemory, worth_remembering
+from supportpilot.longterm import LongTermMemory, UnusableExtraction, worth_remembering
 from supportpilot.observability import get_tracer
 
 log = logging.getLogger(__name__)
+
+MAX_UNUSABLE = 6
 
 
 @dataclass(frozen=True)
@@ -38,8 +44,7 @@ class Claim:
     lease_id: str
     after: int
     through: int | None  # set when a previous worker had already pinned the batch
-    attempts: int
-    claimed_at: dt.datetime
+    attempts: int  # earlier attempts at this batch
 
 
 def exchange(turns: list[Turn]) -> list[dict[str, str]]:
@@ -103,8 +108,10 @@ class IdleExtractor:
         """The customer opened a new conversation: extract the earlier ones now instead of waiting."""
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                "UPDATE conversations SET extract_after = now() "
-                "WHERE user_id = %s AND id <> %s AND extract_after > now() AND extraction_attempts = 0",
+                # Locked in id order, like CustomerProfiles.clear: any other order could deadlock with it.
+                "UPDATE conversations SET extract_after = now() WHERE id IN ("
+                "SELECT id FROM conversations WHERE user_id = %s AND id <> %s AND extract_after > now() "
+                "AND extraction_attempts = 0 ORDER BY id FOR UPDATE)",
                 (user_id, session_id),
             )
         if cur.rowcount:
@@ -130,12 +137,16 @@ class IdleExtractor:
             ):
                 await self._process(claim)
                 root.update(metadata={"cost_usd": round(meter.cost, 6), "tokens": meter.total_tokens})
-        except Exception:  # noqa: BLE001
-            delay = min(60 * 2**claim.attempts, 6 * 3600)
-            log.warning(
-                "memory extraction of %s failed; retry in %ds", claim.session_id, delay, exc_info=True
-            )
-            await self._release(claim, delay)
+        except Exception as exc:  # noqa: BLE001
+            if _unusable(exc) and claim.attempts + 1 >= MAX_UNUSABLE:
+                log.error("giving up on extracting %s for now", claim.session_id, exc_info=True)
+                await self._release(claim, None)
+            else:
+                delay = min(60 * 2**claim.attempts, 6 * 3600)
+                log.warning(
+                    "memory extraction of %s failed; retry in %ds", claim.session_id, delay, exc_info=True
+                )
+                await self._release(claim, delay)
         return True
 
     async def _claim(self) -> Claim | None:
@@ -143,13 +154,13 @@ class IdleExtractor:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """
-                UPDATE conversations SET lease_id = %s, lease_until = now() + make_interval(secs => %s)
+                UPDATE conversations SET lease_id = %s, extraction_attempts = extraction_attempts + 1,
+                    lease_until = now() + make_interval(secs => %s * 2 ^ LEAST(extraction_attempts, 6))
                 WHERE id = (
                     SELECT id FROM conversations
                     WHERE extract_after <= now() AND (lease_until IS NULL OR lease_until < now())
                     ORDER BY extract_after LIMIT 1 FOR UPDATE SKIP LOCKED)
-                RETURNING id, user_id, extracted_through, batch_through, extraction_attempts,
-                          now() AS claimed_at
+                RETURNING id, user_id, extracted_through, batch_through, extraction_attempts
                 """,
                 (lease_id, self._lease),
             )
@@ -162,8 +173,7 @@ class IdleExtractor:
             lease_id=lease_id,
             after=row["extracted_through"],
             through=row["batch_through"],
-            attempts=row["extraction_attempts"],
-            claimed_at=row["claimed_at"],
+            attempts=row["extraction_attempts"] - 1,
         )
 
     async def _process(self, claim: Claim) -> None:
@@ -182,13 +192,19 @@ class IdleExtractor:
             await self._finish(claim, through)  # written before the previous worker died
             return
 
-        if self._gate == "all" or any(worth_remembering(t.user_text, t.actions) for t in turns):
-            await self._long_term.remember(
-                claim.user_id, exchange(turns), {"session_id": claim.session_id, "batch_id": batch_id}
-            )
-        if not await self._finish(claim, through) and await self._cleared_since(claim):
-            # The customer deleted their memory while the model was reading: take it back out.
-            await self._long_term.forget(claim.user_id, batch_id)
+        cleared_at = await self._cleared_at(claim)
+        # Said before the customer deleted their memory (a deletion can race with a message).
+        kept = [t for t in turns if cleared_at is None or t.created_at > cleared_at]
+        if kept and (self._gate == "all" or any(worth_remembering(t.user_text, t.actions) for t in kept)):
+            try:
+                await self._long_term.remember(
+                    claim.user_id, exchange(kept), {"session_id": claim.session_id, "batch_id": batch_id}
+                )
+            finally:
+                # Deleted while the model was reading: take it back out, even if mem0 failed half-way.
+                if await self._cleared_at(claim) != cleared_at:
+                    await self._long_term.forget(claim.user_id, batch_id)
+        await self._finish(claim, through)
 
     async def _pin(self, claim: Claim, through: int) -> bool:
         async with self._pool.connection() as conn:
@@ -198,10 +214,13 @@ class IdleExtractor:
             )
         return cur.rowcount == 1
 
-    async def _finish(self, claim: Claim, through: int) -> bool:
-        """Move the position; stay due if there are more turns. False if the lease was lost."""
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
+    async def _finish(self, claim: Claim, through: int) -> None:
+        """Move the position; stay due if there are more turns."""
+        async with self._pool.connection() as conn, conn.transaction():
+            # Lock first, look second: a turn being written meanwhile must be seen.
+            if not await self._lock(conn, claim):
+                return
+            await conn.execute(
                 """
                 UPDATE conversations c SET
                     extracted_through = %(through)s, batch_through = NULL, extraction_attempts = 0,
@@ -209,41 +228,62 @@ class IdleExtractor:
                     extract_after = CASE WHEN EXISTS (
                         SELECT 1 FROM messages m WHERE m.session_id = c.id AND m.turn_seq > %(through)s)
                         THEN extract_after END
-                WHERE id = %(session)s AND lease_id = %(lease)s
+                WHERE id = %(session)s
                 """,
-                {"through": through, "session": claim.session_id, "lease": claim.lease_id},
+                {"through": through, "session": claim.session_id},
             )
-        return cur.rowcount == 1
 
     async def _nothing_finished(self, claim: Claim) -> None:
         """Nothing new, or the next turn is still open (e.g. waiting for a confirmation)."""
-        async with self._pool.connection() as conn:
+        async with self._pool.connection() as conn, conn.transaction():
+            if not await self._lock(conn, claim):
+                return
             await conn.execute(
                 """
-                UPDATE conversations c SET lease_id = NULL, lease_until = NULL,
+                UPDATE conversations c SET lease_id = NULL, lease_until = NULL, extraction_attempts = 0,
                     extract_after = CASE WHEN EXISTS (
                         SELECT 1 FROM messages m
                         WHERE m.session_id = c.id AND m.turn_seq > c.extracted_through)
                         THEN GREATEST(extract_after, now() + make_interval(secs => %s)) END
-                WHERE id = %s AND lease_id = %s
+                WHERE id = %s
                 """,
-                (min(self._settle, 300), claim.session_id, claim.lease_id),
+                (min(self._settle, 300), claim.session_id),
             )
 
-    async def _release(self, claim: Claim, delay: float) -> None:
+    @staticmethod
+    async def _lock(conn: AsyncConnection, claim: Claim) -> bool:
+        """Lock the conversation; False if the lease is no longer ours."""
+        cur = await conn.execute(
+            "SELECT 1 FROM conversations WHERE id = %s AND lease_id = %s FOR UPDATE",
+            (claim.session_id, claim.lease_id),
+        )
+        return await cur.fetchone() is not None
+
+    async def _release(self, claim: Claim, delay: float | None) -> None:
+        """Give the batch back, due again after ``delay`` seconds (None: not on its own)."""
         async with self._pool.connection() as conn:
             await conn.execute(
                 "UPDATE conversations SET lease_id = NULL, lease_until = NULL, "
-                "extraction_attempts = extraction_attempts + 1, "
-                "extract_after = GREATEST(extract_after, now() + make_interval(secs => %s)) "
+                # A customer who wrote meanwhile has reset the attempts: then keep the new schedule.
+                "extract_after = CASE WHEN extraction_attempts = 0 THEN extract_after "
+                "ELSE GREATEST(extract_after, now()) + make_interval(secs => %s) END "
                 "WHERE id = %s AND lease_id = %s",
                 (delay, claim.session_id, claim.lease_id),
             )
 
-    async def _cleared_since(self, claim: Claim) -> bool:
+    async def _cleared_at(self, claim: Claim) -> dt.datetime | None:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT 1 FROM customer_profiles WHERE user_id = %s AND cleared_at >= %s",
-                (claim.user_id, claim.claimed_at),
+                "SELECT cleared_at FROM customer_profiles WHERE user_id = %s", (claim.user_id,)
             )
-            return await cur.fetchone() is not None
+            row = await cur.fetchone()
+        return row["cleared_at"] if row else None
+
+
+def _unusable(exc: BaseException | None) -> bool:
+    """Whether the model answered unusably; mem0 wraps the error it re-raises."""
+    while exc is not None:
+        if isinstance(exc, UnusableExtraction):
+            return True
+        exc = exc.__cause__
+    return False

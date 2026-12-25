@@ -150,7 +150,8 @@ def _turn_context(state: TurnState) -> str | None:
 
 def _transcript(state: TurnState) -> str:
     """The conversation as text, for the ticket a human agent reads."""
-    lines = [f"{m['role']}: {m['content']}" for m in _conversation(state)]
+    # Indented, so a line inside a message cannot pass for another speaker's.
+    lines = [f"{m['role']}: {m['content']}".replace("\n", "\n    ") for m in _conversation(state)]
     if summary := state.get("summary"):
         lines.insert(0, f"Summary of the earlier part: {summary}")
     return "\n".join(lines)

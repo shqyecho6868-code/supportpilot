@@ -8,7 +8,8 @@ import sys
 import pytest
 
 from supportpilot.conversations import ConversationStore
-from supportpilot.extraction import IdleExtractor
+from supportpilot.extraction import MAX_UNUSABLE, IdleExtractor
+from supportpilot.longterm import UnusableExtraction, check_extraction
 from supportpilot.profile import CustomerProfiles
 from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, chat, confirm, query
 from tests.test_long_term_memory import FakeLongTermMemory
@@ -151,6 +152,66 @@ async def test_crash_after_the_memories_were_written_does_not_write_them_twice(p
     assert _texts(healthy) == ["a", "b"]
 
 
+async def test_crash_loop_backs_off(pool):
+    """Regression: a worker that dies every time made one paid call per lease, forever."""
+
+    class Dies(FakeLongTermMemory):
+        async def remember(self, *args):
+            raise asyncio.CancelledError
+
+    store, extractor = _extractor(pool, Dies({}), lease_seconds=100)
+    await _say(store, "s", "a")
+    leases = []
+    for _ in range(4):
+        with pytest.raises(asyncio.CancelledError):
+            await extractor.run_once()
+        [row] = await query("SELECT extract(epoch FROM lease_until - now())::int AS s FROM conversations")
+        leases.append(round(row["s"], -2))
+        await query("UPDATE conversations SET lease_until = now() - interval '1 s'")
+    assert leases == [100, 200, 400, 800]
+
+
+async def test_outage_is_retried_forever_but_unusable_answers_are_parked(pool):
+    async def attempts(error, n, said):
+        class Fails(FakeLongTermMemory):
+            async def remember(self, *args):
+                raise error
+
+        store, extractor = _extractor(pool, Fails({}))
+        await _say(store, "s", said)
+        done = 0
+        for _ in range(n):
+            await query("UPDATE conversations SET extract_after = now() WHERE extract_after IS NOT NULL")
+            done += await _drain(extractor)
+        [row] = await query("SELECT extract_after IS NULL AS parked, extracted_through FROM conversations")
+        return done, row["parked"], row["extracted_through"]
+
+    wrapped = RuntimeError("mem0 wraps it")
+    wrapped.__cause__ = UnusableExtraction("refusal")
+    assert await attempts(wrapped, 10, "a") == (MAX_UNUSABLE, True, 0)  # not marked as extracted
+    assert await attempts(RuntimeError("503"), 10, "b") == (10, False, 0)  # and a new message revived it
+
+
+async def test_turn_that_arrives_while_the_position_is_saved_stays_due(pool):
+    """Regression: the check for newer turns used a snapshot from before the row lock."""
+    memory = FakeLongTermMemory({})
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", "a")
+    claim = await extractor._claim()
+    [turn] = await store.turns_between("s", after=0)
+    async with pool.connection() as conn, conn.transaction():
+        await conn.execute("SELECT 1 FROM conversations WHERE id = 's' FOR UPDATE")
+        finishing = asyncio.create_task(extractor._finish(claim, turn.seq))
+        await asyncio.sleep(0.2)
+        await conn.execute(
+            "INSERT INTO messages (session_id, user_id, turn_id, turn_seq, role, content, status) "
+            "VALUES ('s', %s, 'late', %s, 'user', 'b', 'received')",
+            (ALICE, turn.seq + 1000),
+        )
+    await finishing
+    assert await query("SELECT extract_after IS NOT NULL AS due FROM conversations") == [{"due": True}]
+
+
 WORKER = """
 import asyncio, sys
 from supportpilot.conversations import ConversationStore
@@ -239,6 +300,72 @@ async def test_memory_deleted_during_extraction_stays_deleted(pool):
     assert memory.remembered == []
 
 
+async def test_memory_deleted_during_a_failing_extraction_stays_deleted(pool):
+    """Regression: mem0 stored the memories, then raised; the clean-up was skipped."""
+    profiles = CustomerProfiles(pool)
+
+    class HalfWay(FakeLongTermMemory):
+        async def remember(self, *args):
+            await profiles.clear(ALICE, self)
+            await super().remember(*args)
+            raise RuntimeError("after the insert")
+
+    memory = HalfWay({})
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", "a")
+    await _drain(extractor)
+    assert memory.remembered == []
+
+
+async def test_deletion_does_not_deadlock_with_other_writers(pool):
+    memory = FakeLongTermMemory({})
+    store, extractor = _extractor(pool, memory, idle=1800)
+    profiles = CustomerProfiles(pool)
+    for i in range(40):
+        await _say(store, f"s{i}", "a")
+    for r in range(15):
+        # Rewrite some rows, so that their physical order differs from the id order.
+        for i in range(0, 40, 7):
+            await store.begin_turn(f"s{(i * 13 + r) % 40}", ALICE, f"r{r}-{i}", "x")
+        await query("UPDATE conversations SET extract_after = now() + interval '1 h'")
+        await asyncio.gather(  # raises DeadlockDetected if the lock order is inconsistent
+            profiles.clear(ALICE, memory),
+            extractor.end_other_sessions(ALICE, "s0"),
+            profiles.clear(ALICE, memory),
+            extractor.end_other_sessions(ALICE, "s1"),
+            store.record_reply(f"s{r % 40}", f"r{r}-0", "x", [], "completed"),
+        )
+
+
+async def test_message_from_before_the_deletion_is_never_extracted(pool):
+    """Even if the deletion missed it when it moved the positions."""
+    memory = FakeLongTermMemory({})
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", "a")
+    await CustomerProfiles(pool).clear(ALICE, memory)
+    await query("UPDATE conversations SET extracted_through = 0, extract_after = now()")
+    await _say(store, "s", "b")
+    await _drain(extractor)
+    assert _texts(memory) == ["b"]
+
+
+async def test_per_turn_extraction_is_undone_by_a_deletion_too(make_client):
+    release = asyncio.Event()
+
+    class Slow(FakeLongTermMemory):
+        async def remember(self, *args):
+            await release.wait()
+            await super().remember(*args)
+
+    memory = Slow({})
+    client, app = await make_client(long_term=memory, long_term_memory_trigger="turn")
+    await chat(client, ALICE, "hello, I live in Toronto", session_id="s")
+    await client.delete("/memory", headers={"X-User-Id": ALICE})
+    release.set()
+    await app.state.ctx.background.drain()
+    assert memory.remembered == []
+
+
 async def test_nothing_is_scheduled_when_long_term_memory_is_off(client):
     await chat(client, ALICE, "hello", session_id="s-off")
     assert await query("SELECT extract_after FROM conversations") == [{"extract_after": None}]
@@ -293,5 +420,75 @@ async def test_mem0_batches_can_be_found_listed_and_forgotten(pool, tmp_path):
             "SELECT new_memory FROM history UNION ALL SELECT content FROM messages"
         ).fetchall()
         assert {r[0] for r in rows} == {"Lives in Boston"}  # nothing of Alice left in mem0's own log
+    finally:
+        await query(f"DROP TABLE IF EXISTS {collection}, {collection}_entities")
+
+
+@pytest.mark.parametrize(
+    ("text", "stop_reason"),
+    [
+        ("", "end_turn"),
+        ("I can't help with that.", "end_turn"),
+        ('{"memory": [{"text": "Lives in Tor', "max_tokens"),
+        ('{"memory": [{"text": "Lives in Toronto"}]}', "refusal"),
+        ('{"facts": []}', "end_turn"),
+        ("[]", "end_turn"),
+    ],
+)
+def test_unusable_extraction_is_an_error(text, stop_reason):
+    """Regression: mem0 logs these and reports success, so the whole batch was lost silently."""
+    with pytest.raises(UnusableExtraction):
+        check_extraction(text, stop_reason)
+
+
+def test_usable_extraction_passes():
+    for text in ('{"memory": []}', '```json\n{"memory": [{"text": "x"}]}\n```', 'Here: {"memory": []}'):
+        check_extraction(text, "end_turn")
+
+
+async def test_unusable_answer_from_the_model_reaches_the_caller(pool, tmp_path):
+    """Through the real mem0 and our metered client; only the HTTP call is replaced."""
+    import uuid
+    from types import SimpleNamespace
+
+    from supportpilot.config import Settings
+    from supportpilot.extraction import _unusable
+    from supportpilot.longterm import Mem0LongTermMemory
+
+    collection = f"mem0_test_{uuid.uuid4().hex[:8]}"
+    memory = Mem0LongTermMemory(
+        database_url=TEST_DATABASE_URL,
+        model="claude-haiku-5-5",
+        api_key="unused",
+        embedding_model=Settings(_env_file=None).embedding_model,
+        collection=collection,
+        history_db=str(tmp_path / "history.db"),
+        keep_recent_messages=False,
+    )
+    answer = {}
+
+    def create(**params):
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=answer["text"])],
+            stop_reason=answer["stop"],
+            usage=None,
+        )
+
+    memory._memory.llm.client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    message = [{"role": "user", "content": "I live in Toronto"}]
+    try:
+        answer.update(text='{"memory": [{"text": "Lives in', stop="max_tokens")
+        with pytest.raises(Exception) as failure:
+            await memory.remember(ALICE, message, {"batch_id": "s:1"})
+        assert _unusable(failure.value)
+        answer.update(text='{"memory": [{"text": "Lives in Toronto"}]}', stop="end_turn")
+        await memory.remember(ALICE, message, {"batch_id": "s:1"})
+        assert await memory.has_batch(ALICE, "s:1")
+        # Without recent messages nothing about the customer is written to the local file.
+        db = memory._memory.db.connection
+        assert db.execute("SELECT count(*) FROM history").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (0,)
+        await memory.forget(ALICE)
+        assert await memory.list_all(ALICE) == []
     finally:
         await query(f"DROP TABLE IF EXISTS {collection}, {collection}_entities")

@@ -27,6 +27,7 @@ Recalled memories pass through the injection guard. Off with ``LONG_TERM_MEMORY=
 
 import asyncio
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -119,6 +120,34 @@ def worth_remembering(user_message: str, actions: list[str]) -> bool:
 
 
 EXTRACTION_CALL = "long_term_memory.extract"
+EXTRACTION_MAX_TOKENS = 4000  # a batch is up to 20 turns
+
+
+class UnusableExtraction(RuntimeError):
+    """The model answered, but not with a complete list of memories."""
+
+
+def check_extraction(text: str, stop_reason: str | None) -> None:
+    """Raise unless mem0 can read this answer.
+
+    mem0 logs an answer it cannot parse and carries on as if there were nothing to remember. Raised
+    from inside the model call, the problem reaches our caller, which can retry the batch.
+    """
+    from mem0.memory.utils import extract_json, remove_code_blocks
+
+    if stop_reason in ("max_tokens", "refusal"):
+        raise UnusableExtraction(f"extraction stopped with {stop_reason}")
+    try:
+        body = remove_code_blocks(text)
+        try:
+            data = json.loads(body, strict=False)
+        except json.JSONDecodeError:
+            data = json.loads(extract_json(body), strict=False)
+        if isinstance(data["memory"], list):
+            return
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise UnusableExtraction(f"extraction is not a list of memories: {text[:200]!r}")
 
 
 def _metered_llm_class(cache_prompt: bool = False):
@@ -155,11 +184,14 @@ def _metered_llm_class(cache_prompt: bool = False):
                     CallUsage.from_response(model, response.usage), name=EXTRACTION_CALL
                 )
                 record(usage)
+                text = "".join(getattr(b, "text", "") or "" for b in response.content)
                 gen.update(
-                    output="".join(getattr(b, "text", "") for b in response.content),
+                    output=text,
                     usage_details=usage.usage_details(),
                     cost_details=usage.cost(),
                 )
+            if not tools:
+                check_extraction(text, response.stop_reason)
             return self._parse_response(response, tools)
 
     return MeteredAnthropicLLM
@@ -177,7 +209,11 @@ class Mem0LongTermMemory:
         history_db: str,
         top_k: int = 5,
         cache_prompt: bool = False,
+        keep_recent_messages: bool = True,
     ):
+        """``keep_recent_messages``: let mem0 keep the last messages and its change log in a local
+        SQLite file, as context for the next extraction. Per-turn extraction needs that. Extraction of
+        whole conversations does not, and without it a deletion leaves no copy on any API host."""
         os.environ.setdefault("MEM0_TELEMETRY", "False")  # before mem0 is imported
         from mem0 import AsyncMemory
         from mem0.configs.llms.anthropic import AnthropicConfig
@@ -189,7 +225,7 @@ class Mem0LongTermMemory:
                 "config": {
                     "model": model,
                     "api_key": api_key,
-                    "max_tokens": 2000,
+                    "max_tokens": EXTRACTION_MAX_TOKENS,
                     "enable_sampling_parameters": False,
                 },
             },
@@ -211,11 +247,15 @@ class Mem0LongTermMemory:
         }
         self._memory = AsyncMemory.from_config(config)
         llm_config = AnthropicConfig(
-            model=model, api_key=api_key, max_tokens=2000, enable_sampling_parameters=False
+            model=model, api_key=api_key, max_tokens=EXTRACTION_MAX_TOKENS, enable_sampling_parameters=False
         )
         self._memory.llm = _metered_llm_class(cache_prompt)(llm_config)
         # Bounded, so an extraction always ends well before its lease (extraction.py) does.
         self._memory.llm.client = self._memory.llm.client.with_options(timeout=60.0, max_retries=2)
+        if not keep_recent_messages:
+            db = self._memory.db
+            db.get_last_messages = lambda *args, **kwargs: []
+            db.save_messages = db.add_history = db.batch_add_history = lambda *args, **kwargs: None
         self._top_k = top_k
 
     async def recall(self, user_id: str, query: str) -> list[str]:
@@ -230,6 +270,7 @@ class Mem0LongTermMemory:
             memories, dropped = [], []
             for item in items or []:
                 text = item.get("memory", "") if isinstance(item, dict) else str(item)
+                text = re.sub(r"[<>]", "", text)  # it is shown inside our own tags
                 if not text:
                     continue
                 # The date lets the model prefer the newer of two notes that disagree.
@@ -303,6 +344,7 @@ def build_long_term_memory(settings) -> LongTermMemory:
             history_db=settings.mem0_history_db,
             top_k=settings.long_term_memory_top_k,
             cache_prompt=settings.long_term_memory_cache,
+            keep_recent_messages=settings.long_term_memory_trigger == "turn",
         )
     except Exception:  # noqa: BLE001
         log.exception("could not start mem0; long-term memory is off")

@@ -207,20 +207,38 @@ class ConversationStore:
 
     # -- rolling summary --------------------------------------------------------------------------
 
-    async def summary_state(self, session_id: str) -> tuple[str | None, int, list[Turn], int]:
-        """(summary, covered_through, finished turns after it, number of turns after it)."""
+    async def summary_state(self, session_id: str) -> tuple[str | None, int, list[Turn], int, int]:
+        """(summary, covered_through, finished turns after it, number of turns after it, number of
+        turns to wait for after a failure)."""
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT content, covered_through FROM conversation_summaries WHERE session_id = %s",
+                "SELECT s.content, COALESCE(s.covered_through, 0) AS covered_through, "
+                "c.summary_retry_turns FROM conversations c "
+                "LEFT JOIN conversation_summaries s ON s.session_id = c.id WHERE c.id = %s",
                 (session_id,),
             )
-            row = await cur.fetchone() or {"content": None, "covered_through": 0}
+            row = await cur.fetchone()
+            if row is None:
+                return None, 0, [], 0, 0
             cur = await conn.execute(
                 _TURNS + "AND u.session_id = %(session)s AND u.turn_seq > %(after)s ORDER BY u.turn_seq",
                 {"settle": self._settle, "session": session_id, "after": row["covered_through"]},
             )
             rows = await cur.fetchall()
-        return row["content"], row["covered_through"], _settled_prefix(rows), len(rows)
+        return (
+            row["content"],
+            row["covered_through"],
+            _settled_prefix(rows),
+            len(rows),
+            row["summary_retry_turns"],
+        )
+
+    async def postpone_summary(self, session_id: str, turns: int) -> None:
+        """Do not summarize again before ``turns`` turns are uncovered (reset by a saved summary)."""
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                "UPDATE conversations SET summary_retry_turns = %s WHERE id = %s", (turns, session_id)
+            )
 
     async def save_summary(self, session_id: str, content: str, *, expected: int, through: int) -> bool:
         """Replace the summary only if it still covers ``expected``; False if another run got there first."""
@@ -245,7 +263,10 @@ class ConversationStore:
             )
             if not cur.rowcount:
                 return False
-            await conn.execute("UPDATE conversations SET version = version + 1 WHERE id = %s", (session_id,))
+            await conn.execute(
+                "UPDATE conversations SET version = version + 1, summary_retry_turns = 0 WHERE id = %s",
+                (session_id,),
+            )
         return True
 
     # -- history for the customer -----------------------------------------------------------------

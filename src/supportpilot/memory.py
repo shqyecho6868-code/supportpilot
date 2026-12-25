@@ -10,7 +10,8 @@ it records the customer's message, so a stale copy is never used and needs no in
 Full tool payloads and reasoning stay in the LangGraph checkpoint for the turn; later turns get the
 text the customer saw plus a one-line log per tool call that ran (name, arguments, outcome).
 
-Redis also keeps the running token count for the conversation token limit.
+Redis also keeps the running token count for the conversation token limit. If Redis is down, turns go
+on from Postgres and the token limit is not enforced until it is back.
 """
 
 import json
@@ -43,15 +44,23 @@ class ConversationMemory:
         return f"sp:session:{session_id}:tokens"
 
     async def tokens_used(self, session_id: str) -> int:
-        raw = await self._redis.get(self._tokens_key(session_id))
+        try:
+            raw = await self._redis.get(self._tokens_key(session_id))
+        except RedisError:
+            log.warning("Redis is unavailable; token limit not enforced for %s", session_id)
+            return 0
         return int(raw) if raw else 0
 
     async def add_tokens(self, session_id: str, tokens: int) -> int:
         key = self._tokens_key(session_id)
-        async with self._redis.pipeline(transaction=True) as pipe:
-            pipe.incrby(key, max(tokens, 0))
-            pipe.expire(key, self._ttl)
-            total, _ = await pipe.execute()
+        try:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                pipe.incrby(key, max(tokens, 0))
+                pipe.expire(key, self._ttl)
+                total, _ = await pipe.execute()
+        except RedisError:
+            log.warning("Redis is unavailable; tokens of %s not counted", session_id)
+            return max(tokens, 0)
         return int(total)
 
     async def begin_turn(self, session_id: str, user_id: str, turn_id: str, text: str) -> Window:

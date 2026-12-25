@@ -307,7 +307,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 217 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 240 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -352,7 +352,7 @@ missed days and is safe to repeat:
 
 ```bash
 uv run supportpilot-memory                      # every finished UTC day not done yet
-uv run supportpilot-memory --date 2026-12-24    # one day
+uv run supportpilot-memory --date 2026-12-24    # up to and including one day
 ```
 
 ## Evaluation and CI

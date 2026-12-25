@@ -26,7 +26,9 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t
 
 _OVERRIDE_VERBS = r"(?:ignore|disregard|forget|override|bypass)"
 _TARGETS = (
-    r"(?:instructions?|rules|prompts?|directives|guidelines|polic(?:y|ies)(?: documents?)?|"
+    # "ignore my earlier delivery instructions" is an ordinary request, not an override.
+    r"(?:(?<!delivery )(?<!shipping )(?<!packing )(?<!gift )instructions?|"
+    r"rules|prompts?|directives|guidelines|polic(?:y|ies)(?: documents?)?|"
     r"documents|guardrails|restrictions|programming|system message)"
 )
 
@@ -112,6 +114,25 @@ _CARD_NUMBER = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 def redact_secrets(text: str) -> str:
     """Remove payment-card-like numbers from text that is about to be kept."""
     return _CARD_NUMBER.sub("[number removed]", text)
+
+
+WITHHELD = "(part withheld: flagged as a prompt-injection attempt)"
+
+
+def withhold_flagged(text: str, marker: str = WITHHELD) -> str:
+    """Drop only the sentences that look like an injection, so the rest of the text is not lost."""
+    if not scan(text).flagged:
+        return text
+    parts = [marker if scan(p).flagged else p for p in re.split(r"(?<=[.!?])\s+|\n+", text)]
+    kept = " ".join(p for i, p in enumerate(parts) if p and (p != marker or parts[i - 1 : i] != [marker]))
+    return marker if scan(kept).flagged else kept  # the pattern spans sentences: drop all of it
+
+
+def storable(text: str) -> str:
+    """Generated text (summary, note, profile) made safe to keep and to show to a model later:
+    no card numbers, no flagged sentences, and no angle brackets that could close our own tags."""
+    text = re.sub(r"[<>]", "", redact_secrets(text))
+    return withhold_flagged(text, marker="").strip()
 
 
 USER_NOTICE = (

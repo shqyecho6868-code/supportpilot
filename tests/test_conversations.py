@@ -278,6 +278,30 @@ async def test_a_message_cannot_belong_to_someone_elses_conversation(pool):
         )
 
 
+async def test_conversation_goes_on_while_redis_is_down(make_client):
+    from redis.exceptions import ConnectionError as RedisDown
+
+    client, app = await make_client()
+
+    def down(*args, **kwargs):
+        raise RedisDown("down")
+
+    redis = app.state.ctx.redis
+    await chat(client, ALICE, "hello", session_id="s-down")
+    redis.execute_command = redis.pipeline = down
+    turn = await chat(client, ALICE, "List my orders", session_id="s-down")
+    assert turn["error"] is None and "ORD-1001" in turn["reply"]
+    assert [m["status"] for m in await stored_messages("s-down")] == ["received", "completed"] * 2
+
+
+async def test_nul_in_a_path_or_cursor_is_a_client_error(client):
+    import base64
+
+    assert (await _get(client, ALICE, "/sessions/a%00b/messages")).status_code == 404
+    cursor = base64.urlsafe_b64encode(b"2026-01-01T00:00:00+00:00|a\x00b").decode()
+    assert (await _get(client, ALICE, "/sessions", cursor=cursor)).status_code == 422
+
+
 async def test_nul_characters_do_not_break_storage(client):
     turn = await chat(client, ALICE, "hello\x00 there", session_id="s-nul")
     assert turn["error"] is None

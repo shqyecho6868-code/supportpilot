@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     batch_through       BIGINT,
     lease_id            TEXT,
     lease_until         TIMESTAMPTZ,
+    -- After a failed summary: do not try again before this many turns are uncovered.
+    summary_retry_turns INTEGER NOT NULL DEFAULT 0,
     UNIQUE (id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, last_active_at DESC, id DESC);

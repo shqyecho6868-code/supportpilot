@@ -40,6 +40,11 @@ def _text_of(message: dict[str, Any]) -> str:
     return " ".join(b.get("text", "") for b in content if b.get("type") == "text")
 
 
+def _turns_in(text: str) -> list[dict[str, Any]]:
+    """The turns of a transcript rendered by ``summarizer.render_turns``."""
+    return [json.loads(line) for line in text.splitlines() if line.startswith('{"turn"')]
+
+
 def _record(messages: list[dict[str, Any]], system: str, output: str) -> None:
     """Pretend token usage (~4 characters per token) so token limits can be tested offline."""
     size = len(system) + len(json.dumps(messages, default=str))
@@ -100,11 +105,11 @@ class RuleBasedLLM:
             }
         if name == "conversation_summary":  # the old summary plus what the customer said
             old = re.search(r"<summary_so_far>\n(.*?)\n</summary_so_far>", text, re.S)[1]
-            said = re.findall(r"^customer: (.*)$", text, re.M)
+            said = [t["customer"] for t in _turns_in(text)]
             return {"summary": "\n".join([] if old == "(empty)" else [old]) + "\n" + "\n".join(said)}
         if name == "daily_note":
-            said = re.findall(r"^customer \[turn (\d+)\]: (.*)$", text, re.M)
-            moved = [(int(seq), m[1]) for seq, line in said if (m := _MOVED.search(line))]
+            said = [(t["turn"], t["customer"]) for t in _turns_in(text)]
+            moved = [(seq, m[1]) for seq, line in said if (m := _MOVED.search(line))]
             facts = [{"key": "home_address", "value": value, "turn": seq} for seq, value in moved]
             return {"note": f"Customer said: {said[0][1]}" if said else "", "facts": facts}
         if name == "profile_update":

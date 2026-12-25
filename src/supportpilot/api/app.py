@@ -85,6 +85,8 @@ def _encode_cursor(at: dt.datetime, session_id: str) -> str:
 def _decode_cursor(cursor: str) -> tuple[dt.datetime, str]:
     try:
         at, _, session_id = base64.urlsafe_b64decode(cursor.encode()).decode().partition("|")
+        if "\x00" in session_id:
+            raise ValueError("NUL in cursor")
         return dt.datetime.fromisoformat(at), session_id
     except (ValueError, binascii.Error):
         raise HTTPException(422, "Invalid cursor") from None
@@ -238,6 +240,19 @@ def create_app(
             tags.append("agentic_rag")
         return tags
 
+    async def remember_turn(
+        ctx: AppContext, user_id: str, session_id: str, thread_id: str, exchange: list[dict[str, str]]
+    ) -> None:
+        """Per-turn extraction; undone if the customer deleted their memory while it ran."""
+        await remember_quietly(
+            ctx.long_term,
+            user_id,
+            exchange,
+            {"session_id": session_id, "thread_id": thread_id, "batch_id": thread_id},
+        )
+        if await ctx.profiles.cleared_since_turn(user_id, thread_id):
+            await ctx.long_term.forget(user_id, thread_id)
+
     async def finish_turn(
         ctx: AppContext, user_id: str, session_id: str, thread_id: str, user_message: str, meter, root
     ) -> dict[str, Any]:
@@ -267,9 +282,7 @@ def create_app(
                 ]
                 if actions:
                     exchange[1]["content"] = f"{reply}\n(Actions taken: {'; '.join(actions)})"
-                remember = remember_quietly(
-                    ctx.long_term, user_id, exchange, {"session_id": session_id, "thread_id": thread_id}
-                )
+                remember = remember_turn(ctx, user_id, session_id, thread_id, exchange)
                 if ctx.settings.long_term_memory_sync:
                     await remember
                 else:
@@ -319,7 +332,10 @@ def create_app(
         except SessionOwnershipError:
             raise HTTPException(403, "This session belongs to another user") from None
         if ctx.extractor and window.version == 0:  # a new conversation
-            await ctx.extractor.end_other_sessions(user_id, session_id)
+            try:
+                await ctx.extractor.end_other_sessions(user_id, session_id)
+            except Exception:  # noqa: BLE001 - they are extracted a little later, when idle
+                log.warning("could not end the earlier sessions of %s", user_id, exc_info=True)
 
         config = {"configurable": {"thread_id": thread_id}}
         initial = {
@@ -497,7 +513,9 @@ def create_app(
         turns: Annotated[int, Query(ge=1, le=100)] = 20,
         before: Annotated[int | None, Query(ge=1, lt=2**63)] = None,
     ) -> MessagePage:
-        rows = await ctx.store.messages_page(user_id, session_id, turns=turns + 1, before=before)
+        rows = None
+        if "\x00" not in session_id:
+            rows = await ctx.store.messages_page(user_id, session_id, turns=turns + 1, before=before)
         if rows is None:  # the same answer whether it does not exist or belongs to someone else
             raise HTTPException(404, "Unknown session")
         seqs = sorted({r["turn_seq"] for r in rows})
