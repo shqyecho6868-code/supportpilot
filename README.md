@@ -308,7 +308,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 279 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 280 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 

@@ -61,6 +61,12 @@ def changes_made(actions: list[str]) -> list[str]:
     ]
 
 
+def unfinished_reply(actions: list[str]) -> str:
+    """Shown while the answer to a confirmation may still be on its way."""
+    done = " and ".join(changes_made(actions))
+    return f"{done[0].upper()}{done[1:]}. " * bool(done) + "The rest of this answer is still being written."
+
+
 def failed_reply(actions: list[str]) -> str:
     """The reply stored for a turn that broke off. It must not ask to repeat what is already done."""
     done = changes_made(actions)

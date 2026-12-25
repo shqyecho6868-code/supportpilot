@@ -183,7 +183,12 @@ class ConversationStore:
     # -- turns cut off by a crash -----------------------------------------------------------------
 
     async def _recover(
-        self, user_id: str | None = None, session_id: str | None = None, turn_id: str | None = None
+        self,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        turn_id: str | None = None,
+        *,
+        stopped: bool = False,
     ) -> None:
         """Give turns that ended without a final reply a true record. Best effort: a turn that cannot
         be recovered now stays open, and nothing is built on it."""
@@ -209,13 +214,15 @@ class ConversationStore:
             rows = await cur.fetchall()
         for row in rows:
             try:
-                await self._recover_turn(row)
+                await self._recover_turn(row, stopped)
             except Exception:  # noqa: BLE001
                 log.warning("could not recover turn %s", row["turn_id"], exc_info=True)
 
-    async def _recover_turn(self, row: dict[str, Any]) -> None:
-        found = await self._recovery.outcome(row["user_id"], row["turn_id"], abandoned=row["abandoned"])
-        if found.status == "awaiting_confirmation":
+    async def _recover_turn(self, row: dict[str, Any], stopped: bool) -> None:
+        found = await self._recovery.outcome(
+            row["user_id"], row["turn_id"], abandoned=row["abandoned"], stopped=stopped
+        )
+        if found.status == "awaiting_confirmation" and (not found.reply or found.actions == row["actions"]):
             return
         async with self._pool.connection() as conn, conn.transaction():
             await conn.execute("SELECT 1 FROM conversations WHERE id = %s FOR UPDATE", (row["session_id"],))
@@ -228,7 +235,8 @@ class ConversationStore:
                 FROM messages WHERE turn_id = %(turn)s AND role = 'user'
                 ON CONFLICT (turn_id, role) DO UPDATE SET
                     content = COALESCE(%(reply)s, m.content), actions = EXCLUDED.actions,
-                    status = EXCLUDED.status, updated_at = now()
+                    status = EXCLUDED.status,
+                    updated_at = CASE WHEN EXCLUDED.status = m.status THEN m.updated_at ELSE now() END
                 WHERE m.status = 'awaiting_confirmation'
                 """,
                 {
@@ -245,12 +253,13 @@ class ConversationStore:
                     "UPDATE conversations SET version = version + 1 WHERE id = %s", (row["session_id"],)
                 )
 
-    async def applied(self, user_id: str, idempotency_key: str) -> bool:
+    async def applied(self, user_id: str, idempotency_key: str) -> dt.datetime | None:
         return await self._recovery.applied(user_id, idempotency_key)
 
     async def interrupted_change(self, user_id: str, turn_id: str) -> str | None:
-        """The stored reply of a turn that made its change but broke off before answering."""
-        await self._recover(user_id, turn_id=turn_id)
+        """The stored reply of a turn that made its change but broke off before answering. The caller
+        holds the turn's confirmation lock, so nothing else is working on it."""
+        await self._recover(user_id, turn_id=turn_id, stopped=True)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT content, actions FROM messages WHERE turn_id = %s AND user_id = %s "

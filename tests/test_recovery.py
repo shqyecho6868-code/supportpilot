@@ -1,6 +1,7 @@
 """A process that dies in the middle of a turn: the stored record must say what was really done."""
 
 import asyncio
+import datetime as dt
 
 import pytest
 
@@ -60,7 +61,7 @@ async def _history(client, user=ALICE):
     return (await client.get("/sessions/s/messages", headers={"X-User-Id": user})).json()["messages"]
 
 
-async def test_crash_while_the_answer_is_written(make_client):
+async def test_crash_while_the_answer_is_written(make_client, monkeypatch):
     client, app = await make_client(llm=DiesAfterTheChange())
     thread_id = await _paused(client)
     with pytest.raises(BaseException):  # noqa: B017, PT011
@@ -70,10 +71,43 @@ async def test_crash_while_the_answer_is_written(make_client):
     # The next message in the conversation already sees the truth, and so does the memory.
     await chat(client, ALICE, "List my orders", session_id="s")
     [_, reply, *_] = await stored_messages("s")
-    assert reply["status"] == "failed" and reply["actions"][-1] == f"{MOVED} succeeded"
-    assert "the shipping address was changed" in reply["content"] and "try again" not in reply["content"]
-    turns = await app.state.ctx.store.turns_between("s", after=0)
-    assert turns[0].actions[-1] == f"{MOVED} succeeded"
+    assert reply["actions"][-1] == f"{MOVED} succeeded"
+    assert reply["content"].startswith("The shipping address was changed.")
+    # The process might still be writing the answer, so nothing is built on the turn yet.
+    assert await app.state.ctx.store.turns_between("s", after=0) == []
+
+    await query("UPDATE messages SET updated_at = now() - interval '1 hour' WHERE status <> 'completed'")
+    monkeypatch.setattr("supportpilot.recovery.MAY_BE_RUNNING", dt.timedelta(0))
+    [turn, _] = await app.state.ctx.store.turns_between("s", after=0)
+    assert turn.actions[-1] == f"{MOVED} succeeded"
+    assert "the shipping address was changed" in turn.reply and "try again" not in turn.reply
+    assert (await stored_messages("s"))[1]["status"] == "failed"
+
+
+async def test_looking_at_the_history_while_the_answer_is_written(make_client):
+    """Regression: for a moment the customer was told that something went wrong."""
+    writing, go_on = asyncio.Event(), asyncio.Event()
+
+    class Slow(RuleBasedLLM):
+        async def respond(self, system, messages, *args, **kwargs):
+            if "replayed" in str(messages[-1]["content"]):
+                writing.set()
+                await go_on.wait()
+            return await super().respond(system, messages, *args, **kwargs)
+
+    client, _ = await make_client(llm=Slow())
+    thread_id = await _paused(client)
+    confirming = asyncio.create_task(confirm(client, ALICE, thread_id, "approve"))
+    await writing.wait()
+    for _ in range(2):
+        [_, reply] = await _history(client)
+        assert reply["status"] == "awaiting_confirmation" and "wrong" not in reply["content"]
+        assert reply["content"].startswith("The shipping address was changed.")
+        assert reply["actions"][-1] == f"{MOVED} succeeded"
+    go_on.set()
+    assert (await confirming).json()["status"] == "completed"
+    [_, reply] = await _history(client)
+    assert reply["status"] == "completed" and "still being written" not in reply["content"]
 
 
 async def test_crash_between_the_change_and_the_checkpoint(make_client, monkeypatch):
