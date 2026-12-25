@@ -194,7 +194,9 @@ class RefundHandler:
                 (SELECT COALESCE(sum((terms->>'amount_cents')::int), 0) FROM action_requests
                  WHERE tool = 'refund_order' AND user_id = %(user)s AND id <> %(id)s
                    AND status IN ('approved', 'executing', 'unknown', 'succeeded')
-                   AND started_at > now() - make_interval(days => %(days)s))::int AS refunded_cents
+                   AND started_at > now() - make_interval(days => %(days)s))::int AS refunded_cents,
+                EXISTS (SELECT 1 FROM cases WHERE order_id = %(order)s AND outcome = 'package_found')
+                    AS package_found
             """,
             {
                 "order": action["target"],

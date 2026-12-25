@@ -171,7 +171,9 @@ def build_mcp_server(
         try:
             if remote is None:
                 raise ToolInputError("Tracking is not available right now.")
-            found = await remote.carrier.read("track_package", {"tracking_number": order["tracking_number"]})
+            number = {"tracking_number": order["tracking_number"]}
+            found = await remote.carrier.read("track_package", number)
+            asked = await remote.carrier.read("get_investigation", number)
         except RemoteError as exc:
             raise ToolInputError(
                 "The carrier's tracking is not available right now. Try again later."
@@ -179,7 +181,8 @@ def build_mcp_server(
         if found["shipment"] is None:
             raise ToolInputError("The carrier has no information about this package.")
         shipment = found["shipment"]
-        lost = lost_package(Shipment.parse(shipment), dt.datetime.now(dt.UTC))
+        liable = bool(asked["investigation"]) and asked["investigation"]["carrier_liable"] is True
+        lost = lost_package(Shipment.parse(shipment), dt.datetime.now(dt.UTC), carrier_liable=liable)
         if lost.code == "marked_delivered":
             return {
                 "order_id": order["id"],
@@ -508,7 +511,8 @@ def build_mcp_server(
             cur = await conn.execute(
                 "SELECT c.id, c.status, c.ticket_id, t.status = 'open' AS with_human FROM cases c "
                 "LEFT JOIN tickets t ON t.id = c.ticket_id "
-                "WHERE c.order_id = %s ORDER BY c.created_at DESC LIMIT 1",
+                "WHERE c.order_id = %s ORDER BY c.created_at DESC LIMIT 1 "
+                "FOR UPDATE OF c",  # a worker may be closing it; also keeps the events in order
                 (order["id"],),
             )
             case = await cur.fetchone()

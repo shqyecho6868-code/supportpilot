@@ -63,7 +63,7 @@ model makes of it.
 | News arrives while a step is running | The case is due again right after the step |
 | Somebody forges a webhook | Without the secret: 401. With it: we look at the case once more |
 | The customer does not answer | One reminder after a day, a human after three |
-| The customer has the package after all | The refund they were asked about is withdrawn |
+| The customer has the package after all | The refund they were asked about is withdrawn, and the case remembers why it was closed: a later request for the money goes to a human, although the carrier still accepts liability |
 | The customer asks for the refund in the chat meanwhile | The newer question replaces the one in the notification; the case follows it |
 | The case goes round in circles | At most 12 steps, then a human |
 
@@ -95,5 +95,9 @@ second run, in which the carrier refuses, ended with a ticket and no refund.
 - One kind of case. A second one would need its own prompt and steps; the loop would stay.
 - The worker looks for due cases every two seconds and an open page asks for notifications every second. With
   many instances or pages, `LISTEN/NOTIFY` or Redis would replace the asking.
+- A question asked in the chat expires after 15 minutes. If it replaced the one in the notification and is not
+  answered, a human takes over. The same happens if the carrier cannot be reached at the moment of the yes.
+- The carrier gets the customer's report as the chat agent wrote it down. Card numbers are removed, names and
+  phone numbers are not.
 - The carrier is a mock with a fixed script. The wording of its answers was written by us.
 - No evaluation of the decisions: a handful of real runs, not a measured success rate.

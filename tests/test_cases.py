@@ -238,6 +238,63 @@ async def test_package_that_turns_up_withdraws_the_refund(desk, commerce):
     assert late["status"] == "rejected" and commerce.ledger.refunds() == []
 
 
+async def _ask_in_chat(desk):
+    return await desk.executor.propose(
+        f"act_{uuid.uuid4().hex}",
+        user_id=IVY,
+        session_id="s",
+        turn_id="t2",
+        tool="refund_order",
+        args={"order_id": ORDER},
+        expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=15),
+    )
+
+
+async def test_no_refund_for_a_package_the_customer_has(desk, commerce):
+    """The carrier still accepts liability, but the customer has told us that the package turned up."""
+    await _until_refund(desk)
+    await desk.report("It turned up at a neighbour's.")
+    await desk.run()
+    asked = await _ask_in_chat(desk)
+    assert (asked["status"], asked["code"]) == ("denied", "package_found") and asked["ticket_id"]
+    # A new case about the same order is no way around it.
+    await desk.report("It says delivered but it is not here.")
+    await desk.run()
+    await desk.store.ring("evt_again", NUMBER)
+    case = await desk.run()
+    assert case["status"] == "handed_over" and commerce.ledger.refunds() == []
+
+
+async def test_question_that_is_open_when_the_package_turns_up(desk, commerce):
+    await _until_refund(desk)
+    asked = await _ask_in_chat(desk)
+    await query("UPDATE cases SET status = 'closed', outcome = 'package_found'")
+    answered = await desk.executor.confirm(asked["id"], user_id=IVY, approve=True)
+    assert (answered["status"], answered["code"]) == ("denied", "package_found")
+    assert commerce.ledger.refunds() == []
+
+
+async def test_customer_who_declined_the_refund_can_change_their_mind(desk, commerce):
+    case = await _until_refund(desk)
+    await desk.executor.confirm(case["action_id"], user_id=IVY, approve=False)
+    await desk.store.wake_for_action(case["action_id"])
+    assert (await desk.run())["outcome"] == "declined"
+    assert (await _ask_in_chat(desk))["status"] == "pending_confirmation"
+
+
+async def test_message_that_arrives_while_the_case_is_being_closed_is_not_lost(desk, pool):
+    await desk.report()
+    first = await desk.run()
+    async with pool.connection() as conn, conn.transaction():  # a worker in the middle of storing its step
+        await conn.execute("UPDATE cases SET status = 'closed' WHERE id = %s", (first["id"],))
+        reporting = asyncio.create_task(desk.report("One more thing."))
+        await asyncio.sleep(0.3)
+        assert not reporting.done()
+    assert (await reporting)["result"]["status"] == "opened"
+    second = await desk.run()
+    assert second["id"] != first["id"] and "One more thing." in desk.sent()[-1]
+
+
 async def test_what_cannot_be_reported(desk):
     late = await desk.report(order="ORD-9001")  # still on its way
     assert late["status"] == "failed" and "has not marked" in late["message"]

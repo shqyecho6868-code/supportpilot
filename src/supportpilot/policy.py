@@ -57,6 +57,7 @@ class RefundFacts:
     earlier: str | None = None  # status of another refund of this order that was or may have been made
     refunded_cents: int = 0  # by this customer within the window, results still unknown included
     provider_failing: bool = False  # circuit breaker
+    package_found: bool = False  # the customer has told us that they have the package after all
     carrier_liable: bool = False  # the carrier's own system says that it lost or misdelivered the package
 
 
@@ -121,6 +122,12 @@ def decide_refund(facts: RefundFacts, limits: RefundLimits) -> Decision:
     lost = lost_package(facts.shipment, facts.now, carrier_liable=facts.carrier_liable)
     if lost.verdict != "confirm":
         return lost
+    if facts.package_found:
+        return Decision(
+            "human",
+            "package_found",
+            "The customer told us earlier that this package has turned up, so a human agent has to decide.",
+        )
     if facts.payment is None:
         return Decision("human", "no_payment", "No payment was found for this order.")
     if facts.payment["refunded_cents"]:

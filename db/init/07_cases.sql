@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS cases (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     closed_at    TIMESTAMPTZ
 );
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS outcome TEXT;  -- how it was closed: package_found, refunded, ...
 CREATE INDEX IF NOT EXISTS idx_cases_due ON cases(wake_at) WHERE status = 'open';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_case_per_order ON cases(order_id) WHERE status = 'open';
 

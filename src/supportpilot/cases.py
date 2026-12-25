@@ -46,7 +46,7 @@ are marked NEW. Decide the one next step:
 - ask_customer: the carrier named something only the customer can answer (a person, a place, a photo).
 - write_to_carrier: pass on what the customer said, or ask what is still unclear.
 - request_refund: the carrier's system shows "liability accepted: yes". A message alone is not enough.
-- close: the customer has the package after all.
+- close: the customer says that they have the package after all. Never for any other reason.
 - hand_over: the carrier has closed the investigation without accepting liability, or it goes round in
   circles.
 - wait: the new messages change nothing and someone still has to answer.
@@ -273,8 +273,11 @@ class CaseWorker:
             case "request_refund":
                 await self._request_refund(case, last, reason)
             case "close":
-                note = message or "Good to hear that you have your package. I have closed the case."
-                await self._commit(case, last, reason, status="closed", notify=note)
+                note = (
+                    f"I have closed the case about your package from {case['order_id']}. If it is still "
+                    "missing, write to us."
+                )
+                await self._commit(case, last, reason, status="closed", notify=note, outcome="package_found")
             case "hand_over":
                 await self._hand_over(case, last, reason)
             case _:
@@ -328,7 +331,10 @@ class CaseWorker:
             log.info("carrier not reachable for case %s", case["id"])
             return "The carrier's system cannot be reached right now."  # the customer may have written
         investigation = found["investigation"] or {}
-        async with self._pool.connection() as conn:
+        async with self._pool.connection() as conn, conn.transaction():
+            # Whoever adds an event locks the case first. So ids are in the order of the commits, and no
+            # message can appear behind one that was read already.
+            await conn.execute("SELECT 1 FROM cases WHERE id = %s FOR UPDATE", (case["id"],))
             for m in investigation.get("messages", []):
                 if m["sender"] == "carrier":
                     await conn.execute(
@@ -381,7 +387,7 @@ class CaseWorker:
             await self._commit(case, last, reason, waiting_for="refund", notify=text, action_id=action["id"])
         elif action["code"] == "already_refunded":
             text = f"Order {case['order_id']} is already refunded, so I have closed the case."
-            await self._commit(case, last, text, status="closed", notify=text)
+            await self._commit(case, last, text, status="closed", notify=text, outcome="refunded")
         elif action["code"] == "facts_unavailable":
             raise RuntimeError("the refund cannot be checked right now")
         else:
@@ -402,12 +408,12 @@ class CaseWorker:
         match action["status"]:
             case "succeeded":
                 text = f"Done: {action['summary']}. I have closed the case."
-                await self._commit(case, last, text, status="closed", notify=text)
+                await self._commit(case, last, text, status="closed", notify=text, outcome="refunded")
             case "rejected":
                 text = (
                     "You declined the refund, so I have closed the case. Write to us if you change your mind."
                 )
-                await self._commit(case, last, text, status="closed", notify=text)
+                await self._commit(case, last, text, status="closed", notify=text, outcome="declined")
             case "pending_confirmation" if not all(e["handled"] for e in events):
                 # The customer wrote something instead of answering, perhaps that the package turned up.
                 asked = "The customer has been asked to confirm the refund."
@@ -468,6 +474,7 @@ class CaseWorker:
         notify: str | None = None,
         action_id: str | None = None,
         ticket_id: str | None = None,
+        outcome: str | None = None,
         keep_waiting: bool = False,
     ) -> None:
         """Everything a step changed here, at once; nothing if another worker has taken over."""
@@ -491,7 +498,8 @@ class CaseWorker:
                 )
             await conn.execute(
                 """
-                UPDATE cases SET status = %(status)s, waiting_for = %(waiting)s, steps = steps + 1,
+                UPDATE cases SET status = %(status)s, outcome = %(outcome)s,
+                    waiting_for = %(waiting)s, steps = steps + 1,
                     action_id = COALESCE(%(action)s, action_id), ticket_id = COALESCE(%(ticket)s, ticket_id),
                     waiting_since = CASE WHEN %(keep)s THEN waiting_since ELSE now() END,
                     closed_at = CASE WHEN %(status)s <> 'open' THEN now() END,
@@ -505,6 +513,7 @@ class CaseWorker:
                 """,
                 {
                     "status": status,
+                    "outcome": outcome,
                     "waiting": waiting_for if status == "open" else None,
                     "action": action_id,
                     "ticket": ticket_id,
