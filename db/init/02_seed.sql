@@ -13,7 +13,8 @@ INSERT INTO customers (id, name, email) VALUES
     ('cust_006', 'Frank Lee',     'frank.lee@example.com'),
     ('cust_007', 'Grace Kim',     'grace.kim@example.com'),
     ('cust_008', 'Henry Wu',      'henry.wu@example.com'),
-    ('cust_009', 'Ivy Chen',      'ivy.chen@example.com');
+    ('cust_009', 'Ivy Chen',      'ivy.chen@example.com')
+ON CONFLICT DO NOTHING;
 
 INSERT INTO orders (id, customer_id, status, items, total_cents, shipping_address, carrier, tracking_number, placed_at) VALUES
     ('ORD-1001', 'cust_001', 'pending',
@@ -163,9 +164,11 @@ INSERT INTO orders (id, customer_id, status, items, total_cents, shipping_addres
     ('ORD-9011', 'cust_009', 'shipped',
      '[{"sku": "SKU-B2B-10", "name": "Insulated Water Bottle", "qty": 1, "unit_price_cents": 2499}]',
      2499, '{"street": "900 Market St", "city": "Philadelphia", "state": "PA", "postal_code": "19107", "country": "US"}',
-     'FedEx', '794600000910', now() - interval '12 days');
+     'FedEx', '794600000910', now() - interval '12 days')
+ON CONFLICT DO NOTHING;
 
 -- An earlier complaint of cust_008 that nobody answered.
 INSERT INTO tickets (id, customer_id, order_id, subject, description, status, created_at) VALUES
     ('TCK-0901', 'cust_008', 'ORD-8001', 'Lamp has not arrived', 'Customer asks where ORD-8001 is.', 'open',
-     now() - interval '6 days');
+     now() - interval '6 days')
+ON CONFLICT DO NOTHING;

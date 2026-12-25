@@ -59,6 +59,13 @@ async def ensure_schema(pool: AsyncConnectionPool) -> None:
             await conn.execute((SQL_DIR / name).read_text(), prepare=False)
 
 
+async def add_demo_data(pool: AsyncConnectionPool) -> None:
+    """The seed's customers, orders and tickets that are not there yet."""
+    async with pool.connection() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('supportpilot:schema'))")
+        await conn.execute((SQL_DIR / "02_seed.sql").read_text(), prepare=False)
+
+
 async def reset_database(conninfo: str) -> None:
     """Drop the application tables (conversations included) and recreate them with seed data."""
     schema = (SQL_DIR / "01_schema.sql").read_text()

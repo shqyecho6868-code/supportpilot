@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     # gets its tokens from an identity provider.
     demo_login: bool = True
 
+    # Adds demo customers and orders that are missing at start-up; nothing that exists is changed. A volume
+    # from an earlier version would otherwise lack the later ones. Turn it off together with demo_login.
+    demo_data: bool = True
+
     # Speech (speech.py): a provider of its own, because Claude has none. Without a key it is off.
     dashscope_api_key: str | None = None
     speech_url: str = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"  # Singapore

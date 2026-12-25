@@ -59,7 +59,7 @@ model makes of it.
 | The process dies during a step | The decision was stored before it was carried out. After the lease another worker does the same step, with the same key, without asking the model again |
 | Two workers take the same case | `FOR UPDATE SKIP LOCKED` and a lease; a worker that was too slow cannot store anything |
 | A webhook arrives twice, late or in the wrong order | It carries no content. The worker fetches the real state; each message of the carrier counts once |
-| A webhook gets lost | A timer asks the carrier every hour |
+| A webhook gets lost | A timer asks the carrier every hour; after a restart all open cases are looked at once |
 | News arrives while a step is running | The case is due again right after the step |
 | Somebody forges a webhook | Without the secret: 401. With it: we look at the case once more |
 | The customer does not answer | One reminder after a day, a human after three |

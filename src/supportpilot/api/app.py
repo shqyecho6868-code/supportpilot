@@ -69,7 +69,7 @@ from supportpilot.auth import Identity, InvalidToken, issue, verify
 from supportpilot.cases import CaseStore, CaseWorker
 from supportpilot.config import Settings, get_settings
 from supportpilot.conversations import ConversationStore, SessionOwnershipError
-from supportpilot.db import create_pool, ensure_schema
+from supportpilot.db import add_demo_data, create_pool, ensure_schema
 from supportpilot.executor import Executor, ExecutorConfig
 from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, answer_question, build_graph
@@ -169,6 +169,8 @@ def create_app(
             checkpointer = AsyncPostgresSaver(pool)
             await checkpointer.setup()
             await ensure_schema(pool)
+            if settings.demo_data:
+                await add_demo_data(pool)
             tracer = configure_tracing(
                 public_key=settings.langfuse_public_key,
                 secret_key=settings.langfuse_secret_key,

@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -104,31 +105,39 @@ class Speech:
 
     @asynccontextmanager
     async def _task(self, kind: str, function: str, model: str, parameters: dict[str, Any]):
-        task_id = str(uuid.uuid4())
-        with get_tracer().span(f"speech:{kind}", as_type="tool", metadata={"model": model}) as obs:
-            try:
-                async with websockets.connect(
-                    self._url,
-                    additional_headers={"Authorization": f"Bearer {self._key}"},
-                    open_timeout=5,
-                    close_timeout=0.1,  # everything has arrived by then; nobody should wait for the goodbye
-                ) as ws:
-                    task = _Task(ws, task_id, self._wait)
-                    await task.command(
-                        "run-task",
-                        {},
-                        task_group="audio",
-                        task=kind,
-                        function=function,
-                        model=model,
-                        parameters=parameters,
-                    )
-                    await task.started()
-                    yield task
-                    obs.update(metadata={"model": model, "usage": task.usage})
-            except (OSError, TimeoutError, KeyError, ValueError, websockets.WebSocketException) as exc:
-                obs.update(level="ERROR", metadata={"model": model, "task_id": task_id})
-                raise SpeechError(type(exc).__name__, task_id) from exc
+        task_id, started, task, level = str(uuid.uuid4()), time.monotonic(), None, "ERROR"
+        try:
+            async with websockets.connect(
+                self._url,
+                additional_headers={"Authorization": f"Bearer {self._key}"},
+                open_timeout=5,
+                close_timeout=0.1,  # everything has arrived by then; nobody should wait for the goodbye
+            ) as ws:
+                task = _Task(ws, task_id, self._wait)
+                await task.command(
+                    "run-task",
+                    {},
+                    task_group="audio",
+                    task=kind,
+                    function=function,
+                    model=model,
+                    parameters=parameters,
+                )
+                await task.started()
+                yield task
+                level = None
+        except (OSError, TimeoutError, KeyError, ValueError, websockets.WebSocketException) as exc:
+            raise SpeechError(type(exc).__name__, task_id) from exc
+        finally:
+            # Recorded at the end and not as a span around it: a generator may be finished in another context
+            # than it was started in.
+            with get_tracer().span(f"speech:{kind}", as_type="tool") as obs:
+                usage = task.usage if task else None
+                seconds = round(time.monotonic() - started, 3)
+                obs.update(
+                    level=level,
+                    metadata={"model": model, "task_id": task_id, "usage": usage, "seconds": seconds},
+                )
 
 
 class _Task:

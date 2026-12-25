@@ -107,8 +107,7 @@ towards them. Everything is checked twice: before the question and after the ans
 
 ```bash
 docker compose up -d --build --wait
-uv run python scripts/reset_db.py               # deletes the conversations in the dev database
-curl -X POST localhost:8100/reset
+uv run python scripts/reset_db.py               # starts afresh: deletes conversations, tickets and refunds
 uv run python scripts/chat.py --user cust_006
 ```
 

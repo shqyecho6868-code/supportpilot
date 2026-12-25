@@ -196,6 +196,23 @@ async def test_repeated_and_lost_webhooks(desk, commerce):
     assert (await desk.run())["waiting_for"] == "refund"
 
 
+async def test_restarted_worker_looks_at_open_cases_at_once(desk, commerce):
+    """The carrier called while nobody was there. The next look by the clock would be an hour away."""
+    await desk.report()
+    await desk.run()
+    await commerce.reply(NUMBER, "Signed for by a J. Lee.")
+    assert not await desk.worker.run_once()
+    worker = desk.new_worker(poll_seconds=0.05)
+    running = asyncio.create_task(worker.run_forever())
+    for _ in range(100):
+        if await desk.told():
+            break
+        await asyncio.sleep(0.05)
+    worker.stop()
+    await running
+    assert await desk.told() == ["Signed for by a J. Lee."]
+
+
 async def test_bell_that_rings_during_a_step_is_not_lost(desk):
     await desk.report()
     case = await desk.worker._claim()

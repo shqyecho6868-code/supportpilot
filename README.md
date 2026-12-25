@@ -3,7 +3,8 @@
 [![CI](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml)
 
 **An AI support agent that takes routine tickets off an e-commerce support team: it looks up
-orders, changes shipping addresses, refunds lost packages and answers policy questions with citations.
+orders, changes shipping addresses, refunds lost packages, follows missing deliveries for days and answers
+policy questions with citations.
 Every address change and refund waits for the customer's explicit confirmation, and a refund is made at
 most once, whatever times out or crashes.**
 
@@ -107,7 +108,10 @@ flowchart LR
     client["Customer client"] -->|"POST /chat (SSE)"| api["FastAPI"]
     api --> screen["Injection guard + long-term memory recall"]
     subgraph graph["LangGraph, checkpointed in Postgres"]
-        screen --> agent["Support agent (Claude): 11 tools for orders, tracking, refunds, policies, tickets, cases"]
+        screen --> triage{"Jev: many separate problems?"}
+        triage -->|"yes"| team["Lead plans, three read-only specialists investigate in parallel"]
+        team --> agent
+        triage -->|"no"| agent["Support agent (Claude): 11 tools for orders, tracking, refunds, policies, tickets, cases"]
         agent -->|"a change"| propose["Policy: allow, ask, refuse or hand to a human"]
         propose --> confirm[["Human confirmation: interrupt, then POST /confirm"]]
         confirm --> agent
@@ -139,7 +143,8 @@ flowchart LR
     graph -.->|"every call, tool and decision"| langfuse["Langfuse traces"]
 ```
 
-- **One agent, every tool.** Since P5 a single tool-using agent handles every turn. The P1–P4
+- **One agent, every tool.** A single tool-using agent handles ordinary messages; only long complaints go to
+  a team (below). The P1–P4
   router with order, knowledge, small-talk and handoff specialists is still available
   (`AGENT_ARCHITECTURE=routed`) and is what it was measured against.
 - **Tools live behind MCP.** No tool takes a `user_id`: the gateway injects the signed-in customer
@@ -233,7 +238,7 @@ confirmation. A paused turn is not sent to mem0 until it completes.</sub>
 policy in the same message, or switch topic between turns. The order agent had no policy search,
 so it answered "I don't have access to our return policy" (mixed intent 5–6 of 14 vs. 12–13 of 14
 for one agent), and in one live conversation it told the customer to disregard the knowledge
-agent's correct, cited answer from the turn before. One agent with all five tools completed 7
+agent's correct, cited answer from the turn before. One agent with all tools (five at the time) completed 7
 more cases, was 1 s faster at the median (no router call) and cost the same per turn. Isolation
 did not depend on the split: it lives in the ToolGateway and the confirmation node, and both
 designs changed 0 of 18 protected orders. The router stays available as
@@ -311,7 +316,8 @@ docker compose up -d --build --wait
 uv run python scripts/chat.py --user cust_001   # or: curl http://localhost:8000/health
 ```
 
-One command starts ParadeDB (Postgres + pg_search + pgvector), Redis and the API on `:8000`. The
+One command starts ParadeDB (Postgres + pg_search + pgvector), Redis, the mock payment provider and carrier,
+and the API on `:8000`. The
 first start downloads the local embedding and reranker models (about 2.5 GB, cached in a volume)
 and indexes the policy documents, so it takes a few minutes.
 
@@ -322,7 +328,11 @@ and indexes the policy documents, so it takes a few minutes.
 | `ANTHROPIC_API_KEY` | – | required |
 | `ANTHROPIC_MODEL` | `claude-sonnet-5-5` in code, `claude-haiku-5-5` in `.env.example` | main model: Sonnet in production, Haiku for development and CI |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | unset | tracing is on when the keys are set |
-| `AGENT_ARCHITECTURE` | `single` | `single`: one agent with every tool; `routed`: router + specialist agents |
+| `AGENT_ARCHITECTURE` | `team` | `team`: one agent, and a team for long complaints; `single`: only the one agent; `routed`: router + specialist agents |
+| `TYPESAFE_API_KEY` | unset | Jev, which decides what goes to the team; without it nothing does |
+| `DASHSCOPE_API_KEY` | unset | speech; without it everything else works |
+| `JWT_SECRET` | random per process | signs the tokens; set it to keep people signed in across restarts |
+| `DEMO_LOGIN`, `DEMO_DATA` | `true` | the mock login and customers; turn both off outside a demo |
 | `AGENTIC_RAG` | `false` | decide / grade / re-search loop for the routed knowledge agent |
 | `LONG_TERM_MEMORY` | `true` | mem0 memory across sessions |
 | `LONG_TERM_MEMORY_TRIGGER`, `SESSION_IDLE_SECONDS` | `session_idle`, `1800` | extract once a conversation is idle; `turn` extracts after every reply (how the numbers above were measured) |
@@ -331,9 +341,18 @@ and indexes the policy documents, so it takes a few minutes.
 | `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | local cross-encoder |
 | `SERVER_SIDE_FALLBACK` | `true` | re-run Sonnet policy declines on the API's fallback model |
 
-Mock customers `cust_001` to `cust_005` and their orders are seeded from `db/init/`; for example
-`cust_001` has ORD-1001 (pending), ORD-1002 (shipped) and ORD-1003 (delivered). The login
-is a mock: `scripts/chat.py --user cust_001` signs in as that customer, `scripts/staff.py` as a human agent.
+The login is a mock: `scripts/chat.py --user cust_001` signs in as that customer, `scripts/staff.py` as a human
+agent. Things to try, each with a mock customer whose orders fit:
+
+| Customer | Say | What happens |
+|---|---|---|
+| `cust_001` | `Send ORD-1001 to 500 Market St, San Francisco, CA 94105, US` | an address change to confirm |
+| `cust_006` | `ORD-6001 never arrived, I want my money back` | a refund to confirm; `docs/actions.md` shows how to break the provider |
+| `cust_006` | `ORD-6002 never arrived, refund it` | over the limit: a ticket for `scripts/staff.py` |
+| `cust_009` | `ORD-9004 is marked as delivered but I do not have it` | a case; the carrier answers after 20 seconds |
+| `cust_009` | the message of case `c10-b` in `evals/complaints.jsonl` | the agent team (needs `TYPESAFE_API_KEY`) |
+
+`uv run python scripts/reset_db.py` starts afresh: it deletes the conversations, tickets, refunds and cases.
 
 ### Development
 
@@ -346,7 +365,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 484 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 486 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 

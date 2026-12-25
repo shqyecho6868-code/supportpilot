@@ -56,6 +56,7 @@ class Server:
             "LLM_PROVIDER": self.llm_provider,
             "LANGFUSE_ENABLED": "false",
             "JWT_SECRET": JWT_SECRET,
+            "DEMO_DATA": "false",
             "LONG_TERM_MEMORY": "false",
             **self.env,
         }

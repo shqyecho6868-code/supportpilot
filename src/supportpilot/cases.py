@@ -192,8 +192,12 @@ class CaseWorker:
         self._stopping = asyncio.Event()
 
     async def run_forever(self) -> None:
+        looked = False
         while not self._stopping.is_set():
             try:
+                if not looked:  # nobody could reach us while we were down: do not wait for the next timer
+                    await self._look_at_all()
+                    looked = True
                 while not self._stopping.is_set() and await self.run_once():
                     pass
             except Exception:  # noqa: BLE001 - e.g. the database is restarting; the lease runs out by itself
@@ -205,6 +209,12 @@ class CaseWorker:
 
     def stop(self) -> None:
         self._stopping.set()
+
+    async def _look_at_all(self) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                "UPDATE cases SET wake_at = now() WHERE status = 'open' AND failures = 0 AND wake_at > now()"
+            )
 
     async def run_once(self) -> bool:
         """Move one case that is due by one step. False if none is."""

@@ -108,3 +108,14 @@ async def test_demo_login_can_be_turned_off(make_client):
     client, _ = await make_client(demo_login=False)
     resp: httpx.Response = await client.post("/auth/login", json={"user_id": ALICE})
     assert resp.status_code == 404
+
+
+async def test_demo_data_is_completed_and_never_overwritten(make_client):
+    """A database from an earlier version lacks the customers that were added later."""
+    await query("DELETE FROM orders WHERE customer_id = 'cust_009'")
+    await query("DELETE FROM customers WHERE id = 'cust_009'")
+    await query("UPDATE orders SET status = 'cancelled' WHERE id = 'ORD-1001'")
+    client, _ = await make_client(demo_data=True)
+    assert (await client.post("/auth/login", json={"user_id": "cust_009"})).status_code == 200
+    rows = await query("SELECT id, status FROM orders WHERE id IN ('ORD-1001', 'ORD-9004') ORDER BY id")
+    assert [r["status"] for r in rows] == ["cancelled", "delivered"]

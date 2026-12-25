@@ -80,6 +80,7 @@ def settings() -> Settings:
         agent_architecture="routed",
         rate_limit_per_minute=0,
         jwt_secret=JWT_SECRET,
+        demo_data=False,  # the tests bring their own state
     )
 
 
