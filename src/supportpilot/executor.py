@@ -24,6 +24,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -164,10 +165,39 @@ class Executor:
         turn_id: str,
         tool: str,
         args: dict[str, Any],
+        tool_call_id: str | None = None,
         expires_at: dt.datetime | None = None,
     ) -> Action:
-        """Record a requested change and decide what to do with it. Repeating it changes nothing."""
+        """Record a requested change and decide what to do with it. Repeating it changes nothing.
+
+        A change that needs no question is marked as being sent at once; only ``run`` sends it."""
+        action, _ = await self._propose(
+            action_id,
+            user_id=user_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            tool=tool,
+            args=args,
+            tool_call_id=tool_call_id,
+            expires_at=expires_at,
+        )
+        return await self._with_ticket(action)
+
+    async def _propose(
+        self,
+        action_id: str,
+        *,
+        user_id: str,
+        session_id: str,
+        turn_id: str,
+        tool: str,
+        args: dict[str, Any],
+        tool_call_id: str | None,
+        expires_at: dt.datetime | None,
+    ) -> tuple[Action, bool]:
+        """(the action, whether this call started it and has to send it)"""
         handler = self._handlers[tool]
+        started = None
         if (action := await self.get(action_id)) is None:
             facts = await handler.gather(user_id, args)
             draft = {
@@ -182,10 +212,11 @@ class Executor:
                 decision = await handler.decide(conn, draft, facts)
                 cur = await conn.execute(
                     "INSERT INTO action_requests (id, user_id, session_id, turn_id, tool, target, args, "
-                    "terms, status, expires_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'proposed', %s) "
+                    "terms, status, tool_call_id, expires_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'proposed', %s, %s) "
                     "ON CONFLICT (id) DO NOTHING",
                     (action_id, user_id, session_id, turn_id, tool, draft["target"], Jsonb(args),
-                     Jsonb(decision.terms), expires_at),
+                     Jsonb(decision.terms), tool_call_id, expires_at),
                 )  # fmt: skip
                 if cur.rowcount and decision.verdict == "confirm":
                     # The customer is asked about one version of a change at a time.
@@ -199,10 +230,12 @@ class Executor:
                         "UPDATE action_requests SET status = 'pending_confirmation' WHERE id = %s",
                         (action_id,),
                     )
-                elif cur.rowcount and decision.verdict in ("deny", "human"):
+                elif cur.rowcount and decision.verdict == "allow":
+                    started = await self._start(conn, action_id)
+                elif cur.rowcount:
                     await self._deny(conn, action_id, decision)
-            action = await self.get(action_id)
-        return await self._with_ticket(action)
+            action = started or await self.get(action_id)
+        return action, started is not None
 
     async def confirm(self, action_id: str, *, user_id: str, approve: bool) -> Action:
         """The customer's answer. Only the first answer counts; later ones return the current state."""
@@ -213,6 +246,7 @@ class Executor:
             return action
         handler = self._handlers[action["tool"]]
         facts = await handler.gather(user_id, action["args"]) if approve else None
+        started = None
         try:
             async with self._pool.connection() as conn, conn.transaction():
                 await self._lock_customer(conn, user_id)
@@ -235,45 +269,68 @@ class Executor:
                             "Ask again to see the current details.",
                         )
                     if decision.verdict == "confirm":
-                        await self._start(conn, action_id)
+                        started = await self._start(conn, action_id)
                     else:
                         await self._deny(conn, action_id, decision)
         except UniqueViolation:  # the index caught what the checks above should have
-            log.error("a second refund of %s was stopped by the database", action["target"])
+            log.error("a second %s of %s was stopped by the database", action["tool"], action["target"])
+            started = None
+            message = "The same change of this order was already made or is being made."
             async with self._pool.connection() as conn, conn.transaction():
-                await self._deny(conn, action_id, Decision("deny", "already_refunded", "Already refunded."))
-        action = await self.get(action_id)
-        if action["status"] == "executing" and current["status"] == "pending_confirmation":
-            action = await self._send(action, first=True)
+                await self._deny(conn, action_id, Decision("deny", "already_in_progress", message))
+        action = await self._send(started, first=True) if started else await self.get(action_id)
         return await self._with_ticket(action)
 
     async def run(
-        self, action_id: str, *, user_id: str, session_id: str, turn_id: str, tool: str, args: dict[str, Any]
+        self,
+        action_id: str,
+        *,
+        user_id: str,
+        session_id: str,
+        turn_id: str,
+        tool: str,
+        args: dict[str, Any],
+        tool_call_id: str | None = None,
     ) -> Action:
         """Carry out a change that needs no confirmation."""
         if TOOLS[tool].risk != "write":
             raise ValueError(f"{tool} needs the customer's confirmation")
-        action = await self.propose(
-            action_id, user_id=user_id, session_id=session_id, turn_id=turn_id, tool=tool, args=args
+        action, started = await self._propose(
+            action_id,
+            user_id=user_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            tool=tool,
+            args=args,
+            tool_call_id=tool_call_id,
+            expires_at=None,
         )
-        if action["status"] != "proposed":
-            return action
-        async with self._pool.connection() as conn, conn.transaction():
-            await self._start(conn, action_id)
-        return await self._send(await self.get(action_id), first=True)
+        return await self._send(action, first=True) if started else action
+
+    async def result_before_upgrade(self, user_id: str, idempotency_key: str) -> tuple[str, bool]:
+        """(content, is_error) for a turn paused by a version without ``action_requests``: what its key
+        says was done, or that the question is no longer valid."""
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT response FROM idempotency_keys WHERE user_id = %s AND key = %s",
+                (user_id, idempotency_key),
+            )
+            row = await cur.fetchone()
+        return (json.dumps(row["response"]), False) if row else (EXPIRED_RESULT, True)
 
     @staticmethod
     async def _lock_customer(conn: AsyncConnection, user_id: str) -> None:
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"actions:{user_id}",))
 
-    async def _start(self, conn: AsyncConnection, action_id: str) -> None:
+    async def _start(self, conn: AsyncConnection, action_id: str) -> Action:
         """Approve and mark as being sent, in the caller's transaction: committed before anything leaves."""
         await conn.execute("UPDATE action_requests SET status = 'approved' WHERE id = %s", (action_id,))
-        await conn.execute(
-            "UPDATE action_requests SET status = 'executing', started_at = now(), "
-            "lease_until = now() + make_interval(secs => %s) WHERE id = %s",
-            (self._config.lease_seconds, action_id),
+        cur = await conn.execute(
+            "UPDATE action_requests SET status = 'executing', started_at = now(), lease_id = %s, "
+            "lease_until = now() + make_interval(secs => %s) WHERE id = %s RETURNING *",
+            (uuid.uuid4().hex, self._config.lease_seconds, action_id),
         )
+        return await cur.fetchone()
 
     @staticmethod
     async def _close(conn: AsyncConnection, action_id: str, status: str) -> None:
@@ -308,13 +365,20 @@ class Executor:
         return await self._settle(action, outcome)
 
     async def _settle(self, action: Action, outcome: Outcome) -> Action:
-        """Store what is known now. An action that is already settled stays as it is."""
+        """Store what is known now. An action that is already settled stays as it is.
+
+        A clear answer counts whoever brings it. "No answer" and "never sent" only speak for the sender's
+        own attempt, so they count only while the sender still has the lease: if it was too slow, someone
+        else has sent the request again."""
+        clear = outcome.status == "succeeded" or (outcome.status == "failed" and outcome.code != "not_sent")
         summary = None
         if outcome.status != "unknown":
             summary = self._handlers[action["tool"]].describe(
                 {**action, "status": outcome.status, "result": outcome.result}
             )
-        delay = min(self._config.first_check_seconds * 2 ** action["checks"], self._config.max_check_seconds)
+        delay = min(
+            self._config.first_check_seconds * 2 ** min(action["checks"], 20), self._config.max_check_seconds
+        )
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """
@@ -325,6 +389,8 @@ class Executor:
                     next_check_at = CASE WHEN %(status)s = 'unknown'
                                          THEN now() + make_interval(secs => %(delay)s) END
                 WHERE id = %(id)s AND status IN ('executing', 'unknown')
+                  AND (%(clear)s OR lease_id = %(lease)s)
+                RETURNING *
                 """,
                 {
                     "status": outcome.status,
@@ -334,38 +400,52 @@ class Executor:
                     "summary": summary,
                     "delay": delay,
                     "id": action["id"],
+                    "clear": clear,
+                    "lease": action["lease_id"],
                 },
             )
-        settled = await self.get(action["id"])
-        if cur.rowcount and outcome.status == "unknown":
+            settled = await cur.fetchone()
+        if settled and outcome.status == "unknown":
             self._wake.set()
-        return settled
+        return settled or await self.get(action["id"])
 
     # -- humans ---------------------------------------------------------------------------------------
 
     async def _with_ticket(self, action: Action) -> Action:
-        """Open the ticket an action needs. Its key is derived, so a retry after a crash opens no second."""
+        """Open the ticket an action needs. Its key is derived, so a retry after a crash opens no second.
+
+        If that does not work now, ``finish_handovers`` tries again until a human has it."""
         if not action["needs_human"] or action["ticket_id"]:
             return action
         terms = json.dumps(action["terms"]) if action["terms"] else "none"
-        ticket = await self.run(
-            f"{action['id']}:ticket",
-            user_id=action["user_id"],
-            session_id=action["session_id"],
-            turn_id=action["turn_id"],
-            tool="create_ticket",
-            args={
-                "subject": f"{action['tool']} needs a human decision",
-                "description": (
-                    f"{action['message']}\nReason: {action['code']}. Action: {action['id']} "
-                    f"({action['status']}). Terms: {terms}. Conversation: {action['session_id']}."
-                ),
-                **({"order_id": action["target"]} if action["target"] else {}),
-            },
-        )
-        ticket_id = (ticket["result"] or {}).get("ticket_id")
+        text = {
+            "subject": f"{action['tool']} {action['target']} needs a human decision".replace("  ", " "),
+            "description": (
+                f"{action['message']}\nReason: {action['code']}. Action: {action['id']} "
+                f"({action['status']}). Terms: {terms}. Conversation: {action['session_id']}."
+            ),
+        }
+        ticket_id = None
+        # Should the tool refuse the order number, a ticket without one is better than none.
+        for key, args in (("ticket", {**text, "order_id": action["target"]}), ("ticket:general", text)):
+            ticket = await self.run(
+                f"{action['id']}:{key}",
+                user_id=action["user_id"],
+                session_id=action["session_id"],
+                turn_id=action["turn_id"],
+                tool="create_ticket",
+                args=args,
+            )
+            if ticket["status"] != "failed":
+                ticket_id = (ticket["result"] or {}).get("ticket_id")
+                break
         if ticket_id is None:
-            log.error("no ticket could be opened for action %s", action["id"])
+            log.warning("action %s still needs a ticket", action["id"])
+            async with self._pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE action_requests SET next_check_at = now() + interval '30 s' WHERE id = %s",
+                    (action["id"],),
+                )
             return action
         async with self._pool.connection() as conn:
             await conn.execute(
@@ -418,7 +498,7 @@ class Executor:
             cur = await conn.execute(
                 """
                 UPDATE action_requests SET lease_until = now() + make_interval(secs => %s),
-                    checks = checks + 1, announce = TRUE
+                    lease_id = %s, checks = checks + 1, announce = TRUE
                 WHERE id = (
                     SELECT id FROM action_requests
                     WHERE status IN ('executing', 'unknown') AND (lease_until IS NULL OR lease_until < now())
@@ -426,7 +506,7 @@ class Executor:
                     ORDER BY next_check_at NULLS FIRST LIMIT 1 FOR UPDATE SKIP LOCKED)
                 RETURNING *, extract(epoch FROM now() - started_at) AS age
                 """,
-                (self._config.lease_seconds,),
+                (self._config.lease_seconds, uuid.uuid4().hex),
             )
             action = await cur.fetchone()
         if action is None:
@@ -492,11 +572,13 @@ class Executor:
                     )
 
     async def finish_handovers(self) -> None:
-        """Open the tickets that a crash left out."""
+        """Open the tickets that a crash or an error left out."""
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT * FROM action_requests WHERE needs_human AND ticket_id IS NULL "
-                "AND created_at < now() - make_interval(secs => %s) LIMIT 20",
+                "AND COALESCE(finished_at, started_at) < now() - make_interval(secs => %s) "
+                "AND (next_check_at IS NULL OR next_check_at <= now()) "
+                "ORDER BY next_check_at NULLS FIRST, created_at LIMIT 20",
                 (self._config.lease_seconds,),
             )
             actions = await cur.fetchall()
@@ -522,6 +604,8 @@ class Executor:
                 f" Nothing was changed. Ticket {action['ticket_id']} is open and a human agent will follow "
                 "up; do not open another one."
             )
+        elif action["needs_human"]:
+            text += " Nothing was changed. It is being passed on to a human agent, who will follow up."
         return text, True
 
     def question(self, action: Action) -> dict[str, Any]:

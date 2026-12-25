@@ -16,6 +16,8 @@ class ChatRequest(BaseModel):
 
 class ConfirmRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=200)
+    # Which question is answered: ``action_id`` of the confirmation request. One turn can ask several.
+    action_id: str | None = Field(default=None, max_length=200)
     decision: Literal["approve", "reject"]
 
 

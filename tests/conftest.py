@@ -191,9 +191,21 @@ async def chat(
     }
 
 
-async def confirm(client: httpx.AsyncClient, user_id: str, thread_id: str, decision: str) -> httpx.Response:
+async def confirm(
+    client: httpx.AsyncClient, user_id: str, thread_id: str, decision: str, action_id: str | None = None
+) -> httpx.Response:
+    """Answer a confirmation request; without ``action_id`` the newest one of that turn."""
+    if action_id is None:
+        rows = await query(
+            "SELECT id FROM action_requests WHERE turn_id = %s AND expires_at IS NOT NULL "
+            "ORDER BY created_at DESC LIMIT 1",
+            thread_id,
+        )
+        action_id = rows[0]["id"] if rows else None
     return await client.post(
-        "/confirm", json={"thread_id": thread_id, "decision": decision}, headers={"X-User-Id": user_id}
+        "/confirm",
+        json={"thread_id": thread_id, "action_id": action_id, "decision": decision},
+        headers={"X-User-Id": user_id},
     )
 
 

@@ -221,7 +221,7 @@ class AgentRunner:
                     break
                 confirmation = state.interrupts[0].value
                 resumed = time.monotonic()
-                await graph.ainvoke(Command(resume="approve"), config)
+                await graph.ainvoke(Command(resume=["approve", confirmation["action_id"]]), config)
                 seconds += time.monotonic() - resumed
                 state = await graph.aget_state(config)
             values = state.values

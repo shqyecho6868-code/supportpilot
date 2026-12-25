@@ -62,6 +62,7 @@ class ToolResult:
     is_error: bool
     # Injection-guard pattern names that matched the raw result (empty if clean).
     injection_flags: tuple[str, ...] = field(default=())
+    crashed: bool = False  # the tool broke down, instead of refusing for a reason it gave
 
     def as_dict(self) -> dict[str, Any]:
         try:
@@ -152,4 +153,10 @@ class ToolGateway:
                     "seconds": round(time.monotonic() - started, 3),
                 },
             )
-        return ToolResult(content=text, is_error=bool(result.is_error), injection_flags=flags)
+        return ToolResult(
+            content=text,
+            is_error=bool(result.is_error),
+            injection_flags=flags,
+            # MCP reports a refusal as "Error executing tool x: reason" and hides the reason of a crash.
+            crashed=bool(result.is_error) and text.strip() == f"Error executing tool {name}",
+        )

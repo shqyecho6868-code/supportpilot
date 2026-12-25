@@ -97,7 +97,8 @@ async def test_pending_confirmation_survives_restart(server):
     first_pid = server.proc.pid
     resp = await _post(server, "/chat", json={"message": CHANGE}, headers={"X-User-Id": ALICE}, timeout=30)
     events = dict(parse_sse(resp.text))
-    thread_id = events["confirmation_required"]["thread_id"]
+    question = events["confirmation_required"]
+    answer = {"thread_id": question["thread_id"], "action_id": question["action_id"], "decision": "approve"}
 
     server.kill()
     with pytest.raises(httpx.ConnectError):
@@ -109,7 +110,7 @@ async def test_pending_confirmation_survives_restart(server):
     resp = await _post(
         server,
         "/confirm",
-        json={"thread_id": thread_id, "decision": "approve"},
+        json=answer,
         headers={"X-User-Id": ALICE},
         timeout=30,
     )
@@ -125,7 +126,7 @@ async def test_pending_confirmation_survives_restart(server):
     resp = await _post(
         server,
         "/confirm",
-        json={"thread_id": thread_id, "decision": "approve"},
+        json=answer,
         headers={"X-User-Id": ALICE},
         timeout=30,
     )
@@ -140,8 +141,10 @@ async def test_change_made_just_before_a_crash_is_not_reported_as_undone(server)
     server.start()
     body = {"message": CHANGE, "session_id": "s-crash"}
     resp = await _post(server, "/chat", json=body, headers=alice, timeout=30)
-    thread_id = dict(parse_sse(resp.text))["confirmation_required"]["thread_id"]
-    approve = {"json": {"thread_id": thread_id, "decision": "approve"}, "headers": alice}
+    question = dict(parse_sse(resp.text))["confirmation_required"]
+    thread_id = question["thread_id"]
+    answer = {"thread_id": thread_id, "action_id": question["action_id"], "decision": "approve"}
+    approve = {"json": answer, "headers": alice}
     with pytest.raises(httpx.ReadTimeout):  # the change is made; the answer never comes
         await _post(server, "/confirm", **approve, timeout=3)
     server.kill()
@@ -200,7 +203,11 @@ async def test_refund_survives_kill_9(server, commerce_process, moment):
     question = dict(parse_sse(resp.text))["confirmation_required"]
     async with httpx.AsyncClient(base_url=commerce_process) as provider:
         await provider.post("/faults", json={"tool": "create_refund", "mode": "hang_after"})
-        approve = {"thread_id": question["thread_id"], "decision": "approve"}
+        approve = {
+            "thread_id": question["thread_id"],
+            "action_id": question["action_id"],
+            "decision": "approve",
+        }
         try:
             resp = await _post(server, "/confirm", json=approve, headers=frank, timeout=3)
             assert "being checked" in resp.json()["reply"]

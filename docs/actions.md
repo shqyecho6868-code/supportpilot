@@ -78,6 +78,13 @@ A trigger in Postgres (`db/init/06_actions.sql`) refuses every other transition,
    the limits.
 6. **A unique index** allows one refund per order that was made or may have been made. It holds even if
    the code above it is wrong.
+7. **An answer names its question.** `/confirm` carries the `action_id` of the request it answers. A
+   repeated click cannot approve the next question of the same turn, which the customer has not seen.
+8. **"Never sent" only counts from whoever holds the lease.** A process that was too slow cannot overrule
+   the one that took over and may have sent the request.
+
+A second address change of an order waits until the first is settled, so an old one that is sent again
+cannot overwrite a newer one.
 
 ## Rules for refunds
 
@@ -127,11 +134,15 @@ Other faults: `error_before`, `error_after`, `hang_before`, `late`, `slow`, `dec
 `tests/test_executor.py` covers each rule above, and a random test mixes requests, answers, crashes, faults
 and checks from two instances, then compares our records with the provider's books: one refund per order,
 no limit exceeded, nothing without a yes, nothing left open. `RANDOM_SEEDS=80` runs more of it.
-`tests/test_restart.py` kills the real API process with SIGKILL during a refund.
+`tests/test_restart.py` kills the real API process with SIGKILL during a refund. `tests/test_refund_flow.py`
+goes through the API: two refunds in one turn, repeated clicks, crashes, and what the history says meanwhile.
 
 ## Known limits
 
 * The providers are mocks. A real one has its own rules for how long it remembers a key (often 24 hours),
   which is why an action older than that is never sent again but handed to a human.
 * An `unknown` result waits up to five minutes between checks; there is no webhook yet.
+* Summaries, daily notes and long-term memory wait up to an hour for an unknown result. If it arrives later,
+  the conversation and its summary are corrected, but a daily note or a mem0 memory written meanwhile is not.
+  The agent always asks `get_refund_status` before it says anything about a refund.
 * Only full refunds, only for lost packages. Everything else is a ticket.

@@ -27,7 +27,14 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sse_starlette import EventSourceResponse
 
-from supportpilot.actions import AWAITING, action_log, changes_made, failed_reply, paused_action_log
+from supportpilot.actions import (
+    AWAITING,
+    FAILED_REPLY,
+    action_log,
+    being_checked,
+    changes_made,
+    paused_action_log,
+)
 from supportpilot.api.schemas import (
     ActionPage,
     ChatRequest,
@@ -342,21 +349,21 @@ def create_app(
         )
         return {"interrupted": bool(state.interrupts), "result": result, "usage": usage}
 
-    async def record_failure(ctx: AppContext, session_id: str, thread_id: str) -> str:
+    async def record_failure(ctx: AppContext, user_id: str, session_id: str, thread_id: str) -> str:
         """A turn broke off: store what really happened, including changes that were already made.
         Returns what to tell the customer."""
         message = "Something went wrong. Please try again."
         try:
-            state = await ctx.graph.aget_state({"configurable": {"thread_id": thread_id}})
-            if state.interrupts:
-                text = state.interrupts[0].value["message"]
-                actions, status = paused_action_log(state.values, AWAITING), "awaiting_confirmation"
-            else:
-                actions, status = action_log(state.values.get("messages") or []), "failed"
-                text = failed_reply(actions)
-                if changes_made(actions):
-                    message = text
-            await ctx.memory.record_reply(session_id, thread_id, text, actions=actions, status=status)
+            found = await ctx.store.what_happened(user_id, thread_id)
+            text = found.reply
+            if text is None:  # the customer was asked, and that is still how it stands
+                state = await ctx.graph.aget_state({"configurable": {"thread_id": thread_id}})
+                text = state.interrupts[0].value["message"] if state.interrupts else FAILED_REPLY
+            if changes_made(found.actions) or being_checked(found.actions):
+                message = text
+            await ctx.memory.record_reply(
+                session_id, thread_id, text, actions=found.actions, status=found.status
+            )
         except Exception:  # noqa: BLE001 - the customer's message is stored already
             log.exception("could not record the failure of turn %s", thread_id)
         return message
@@ -443,7 +450,7 @@ def create_app(
                 await queue.put(sse("usage", done["usage"]))
             except Exception:
                 log.exception("chat turn failed (thread %s)", thread_id)
-                message = await record_failure(ctx, session_id, thread_id)
+                message = await record_failure(ctx, user_id, session_id, thread_id)
                 await queue.put(sse("error", {"thread_id": thread_id, "message": message}))
             finally:
                 if turn_lock:
@@ -502,6 +509,17 @@ def create_app(
                 )
             raise HTTPException(409, "No pending confirmation for this thread")
         pending = state.interrupts[0].value
+        action_id = pending.get("action_id")  # missing in turns paused before the executor existed
+        if action_id and body.action_id != action_id:
+            if body.action_id is None:
+                raise HTTPException(422, "action_id is required: it is part of the confirmation request")
+            raise HTTPException(
+                409,
+                {
+                    "error": "already_answered",
+                    "message": "This request was already answered; a different one is waiting now.",
+                },
+            )
         session_id = state.values["session_id"]
         with (
             metered() as meter,
@@ -517,17 +535,17 @@ def create_app(
             # A request that has expired or was replaced is resumed too, so the turn ends cleanly and the
             # conversation says so. The executor decides, not the client's clock.
             try:
-                await ctx.graph.ainvoke(Command(resume=body.decision), config)
+                await ctx.graph.ainvoke(Command(resume=[body.decision, action_id]), config)
                 await finish_turn(
                     ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
                 )
             except Exception:
-                await record_failure(ctx, session_id, body.thread_id)
+                await record_failure(ctx, user_id, session_id, body.thread_id)
                 raise
         ctx.tracer.flush()
         state = await ctx.graph.aget_state(config)
 
-        action = await ctx.executor.get(pending["action_id"])
+        action = await ctx.executor.get(action_id) if action_id else {"status": None}
         if action["status"] == "expired":
             raise HTTPException(
                 410,

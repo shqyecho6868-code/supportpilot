@@ -28,7 +28,10 @@ def _order_id(args: dict[str, Any]) -> str:
 
 
 def _local_outcome(result: ToolResult) -> Outcome:
-    """A tool that works on our own database in one transaction: an error means that nothing happened."""
+    """A tool that works on our own database in one transaction. A refusal means that nothing happened;
+    after a crash the transaction may still have been committed, and trying again may work."""
+    if result.crashed:
+        return Outcome("unknown", code="tool_crashed")
     if result.is_error:
         return Outcome("failed", code="refused", message=result.content)
     return Outcome("succeeded", json.loads(result.content))
@@ -59,6 +62,18 @@ class AddressHandler:
     async def decide(self, conn: AsyncConnection, action: Action, facts: ToolResult) -> Decision:
         if facts.is_error:
             return Decision("deny", "order_unavailable", facts.content)
+        cur = await conn.execute(
+            "SELECT 1 FROM action_requests WHERE tool = 'update_address' AND target = %s AND id <> %s "
+            "AND status IN ('approved', 'executing', 'unknown')",
+            (action["target"], action["id"]),
+        )
+        if await cur.fetchone():
+            return Decision(
+                "deny",
+                "change_in_progress",
+                f"An earlier address change of order {action['target']} is still being checked. Nothing "
+                "was changed by this request; the customer can ask again in a minute.",
+            )
         address = {k: action["args"].get(k) for k in ADDRESS_FIELDS}
         return decide_address(json.loads(facts.content), address)
 
@@ -190,6 +205,15 @@ class RefundHandler:
         )
 
     async def _provider_failing(self, conn: AsyncConnection) -> bool:
+        if not await self._breaker_open(conn):
+            return False
+        if await self._breaker_open(conn, after_pause=True):
+            return True
+        # The pause is over. One at a time from here, so that only one refund is the trial.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('refund-trial', 0))")
+        return await self._breaker_open(conn, after_pause=True)
+
+    async def _breaker_open(self, conn: AsyncConnection, *, after_pause: bool = False) -> bool:
         cur = await conn.execute(
             """
             SELECT count(*) = %(failures)s AND bool_and(bad_at IS NOT NULL) AS failing,
@@ -206,7 +230,7 @@ class RefundHandler:
             {"pause": self.breaker_seconds, "failures": self.breaker_failures},
         )
         row = await cur.fetchone()
-        return bool(row["failing"] and (row["paused"] or row["trying"]))
+        return bool(row["failing"] and (not after_pause or row["paused"] or row["trying"]))
 
     def outcome(self, action: Action, result: ToolResult) -> Outcome:
         if result.is_error:  # our own tool refused or crashed; the provider may have been called

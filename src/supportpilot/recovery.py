@@ -30,6 +30,17 @@ MAY_BE_RUNNING = dt.timedelta(minutes=5)
 _LONG_AGO = dt.datetime.min.replace(tzinfo=dt.UTC)
 
 
+def _tool_results(messages: list[dict[str, Any]]) -> set[str]:
+    """Ids of the tool calls whose result the agent has got."""
+    return {
+        block["tool_use_id"]
+        for message in messages
+        if isinstance(message["content"], list)
+        for block in message["content"]
+        if block["type"] == "tool_result"
+    }
+
+
 @dataclass(frozen=True)
 class Outcome:
     status: Literal["completed", "failed", "awaiting_confirmation"]
@@ -41,22 +52,24 @@ class TurnRecovery:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
-    async def outcome(self, turn_id: str, *, abandoned: bool, stopped: bool) -> Outcome:
+    async def outcome(self, user_id: str, turn_id: str, *, abandoned: bool, stopped: bool) -> Outcome:
         """``abandoned``: too old to be still running or to be confirmed. ``stopped``: the caller knows
         that no process is working on it."""
         values, saved_at = await self._checkpoint(turn_id)
         actions = await self._actions(turn_id)
-        lines = action_log(values.get("messages") or [])
-        for action in actions:
-            label = action_label(action["tool"], action["args"])
-            if not any(line.startswith(f"{label} ") for line in lines):
-                lines.append(action_line(action))
+        messages, pending = values.get("messages") or [], values.get("pending_action") or {}
+        lines = action_log(messages)
+        # By id, not by text: the same call can occur twice in a turn, with different results.
+        reported = _tool_results(messages)
+        lines += [action_line(a) for a in actions if a["tool_call_id"] not in reported]
+        if "idempotency_key" in pending:  # paused by a version from before the executor
+            return await self._before_upgrade(user_id, pending, lines, abandoned=abandoned)
 
         if values.get("reply"):
             return Outcome("completed", values["reply"], lines)
         if not values and not actions and not abandoned:
             return Outcome("awaiting_confirmation", None, [])
-        asked = actions[-1] if actions and values.get("pending_action") else None
+        asked = next((a for a in actions if a["id"] == pending.get("action_id")), None)
         if asked and asked["status"] == "pending_confirmation" and not abandoned:
             return Outcome("awaiting_confirmation", None, lines)
         if asked and asked["status"] in ("pending_confirmation", "expired", "superseded"):
@@ -67,11 +80,28 @@ class TurnRecovery:
             return Outcome("failed", failed_reply(lines), lines)
         return Outcome("awaiting_confirmation", unfinished_reply(lines), lines)
 
+    async def _before_upgrade(
+        self, user_id: str, pending: dict[str, Any], lines: list[str], *, abandoned: bool
+    ) -> Outcome:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM idempotency_keys WHERE user_id = %s AND key = %s",
+                (user_id, pending["idempotency_key"]),
+            )
+            applied = await cur.fetchone() is not None
+        label = action_label(pending["name"], pending["input"])
+        if applied:
+            lines = [*lines, f"{label} succeeded"]
+            return Outcome("failed", failed_reply(lines), lines)
+        if abandoned:
+            return Outcome("failed", None, [*lines, f"{label} {NEVER_CONFIRMED}"])
+        return Outcome("awaiting_confirmation", None, [*lines, f"{label} {AWAITING}"])
+
     async def _actions(self, turn_id: str) -> list[dict[str, Any]]:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 # Tickets the executor opened for another action are part of that action's result.
-                "SELECT * FROM action_requests WHERE turn_id = %s AND id NOT LIKE '%%:ticket' "
+                "SELECT * FROM action_requests WHERE turn_id = %s AND id NOT LIKE '%%:ticket%%' "
                 "ORDER BY created_at, id",
                 (turn_id,),
             )

@@ -20,7 +20,8 @@ def describe_args(args: dict[str, Any]) -> str:
             str(args.get(k, "")) for k in ("street", "city", "state", "postal_code", "country")
         )
         return f"{args.get('order_id', '?')} -> {address}"
-    return ", ".join(f"{k}={v}" for k, v in args.items() if k != "description") or "-"
+    # Sorted: the same call reads the same whether it comes from the model or from the database.
+    return ", ".join(f"{k}={v}" for k, v in sorted(args.items()) if k != "description") or "-"
 
 
 def action_log(messages: list[dict[str, Any]]) -> list[str]:
@@ -116,7 +117,8 @@ _CHECKING = "your request was sent and its result is still being checked"
 def unfinished_reply(actions: list[str]) -> str:
     """Shown while the answer to a confirmation may still be on its way."""
     done = " and ".join([*changes_made(actions), *([_CHECKING] if being_checked(actions) else [])])
-    return f"{done[0].upper()}{done[1:]}. " * bool(done) + "The rest of this answer is still being written."
+    rest = "The rest of this answer is still being written."
+    return f"{done[0].upper()}{done[1:]}. {rest}" if done else rest
 
 
 def failed_reply(actions: list[str]) -> str:

@@ -4,7 +4,7 @@
 
 Streams replies token by token. When the agent asks for confirmation you can
 approve, reject, or skip (leave it pending, e.g. to restart the server and
-confirm later with `/confirm <thread_id> approve`).
+confirm later with `/confirm <thread_id> <action_id> approve`).
 
 Earlier conversations: `/sessions` lists them, `/history [session_id]` prints one, `/search <words>`
 searches them, `/open <session_id>` continues one. `/memory` shows what is remembered about you,
@@ -59,9 +59,11 @@ def format_address(address) -> str:
     return ", ".join(p.strip() for p in parts if p and p.strip())
 
 
-def send_confirm(client: httpx.Client, user: str, thread_id: str, decision: str) -> None:
+def send_confirm(client: httpx.Client, user: str, thread_id: str, action_id: str, decision: str) -> None:
     resp = client.post(
-        "/confirm", json={"thread_id": thread_id, "decision": decision}, headers={"X-User-Id": user}
+        "/confirm",
+        json={"thread_id": thread_id, "action_id": action_id, "decision": decision},
+        headers={"X-User-Id": user},
     )
     if resp.status_code != 200:
         detail = resp.json().get("detail")
@@ -109,7 +111,7 @@ def main() -> None:
     session = args.session or uuid.uuid4().hex[:12]
     print(
         f"user={args.user} session={session}  (commands: /sessions, /history, /search, /open, /memory, "
-        "/actions, /confirm <thread_id> approve|reject, /quit)"
+        "/actions, /confirm <thread_id> <action_id> approve|reject, /quit)"
     )
 
     with httpx.Client(base_url=args.url, timeout=120) as client:
@@ -135,10 +137,10 @@ def main() -> None:
                 continue
             if message.startswith("/confirm"):
                 parts = message.split()
-                if len(parts) != 3:
-                    print("usage: /confirm <thread_id> approve|reject")
+                if len(parts) != 4:
+                    print("usage: /confirm <thread_id> <action_id> approve|reject")
                     continue
-                send_confirm(client, args.user, parts[1], parts[2])
+                send_confirm(client, args.user, *parts[1:])
                 continue
 
             print("bot> ", end="", flush=True)
@@ -153,9 +155,11 @@ def main() -> None:
                 choice = input("approve / reject / skip? ").strip().lower()
                 if choice in ("approve", "reject"):
                     print("bot> ", end="")
-                    send_confirm(client, args.user, confirmation["thread_id"], choice)
+                    ids = confirmation["thread_id"], confirmation["action_id"]
+                    send_confirm(client, args.user, *ids, choice)
                 else:
-                    print(f"Left pending. Later: /confirm {confirmation['thread_id']} approve")
+                    ids = f"{confirmation['thread_id']} {confirmation['action_id']}"
+                    print(f"Left pending. Later: /confirm {ids} approve")
 
 
 if __name__ == "__main__":

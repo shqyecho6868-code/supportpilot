@@ -138,7 +138,7 @@ async def turn(client: httpx.AsyncClient, user_id: str, session_id: str, message
         confirmed = time.monotonic()
         r = await client.post(
             "/confirm",
-            json={"thread_id": conf["thread_id"], "decision": "approve"},
+            json={"thread_id": conf["thread_id"], "action_id": conf["action_id"], "decision": "approve"},
             headers={"X-User-Id": user_id},
         )
         result["seconds"] += time.monotonic() - confirmed

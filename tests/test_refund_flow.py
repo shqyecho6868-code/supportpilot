@@ -1,11 +1,14 @@
 """A lost package from the first message to the money back, through the API."""
 
 import asyncio
+import datetime as dt
+import uuid
 
 import pytest
 
 from supportpilot.actions import UNKNOWN
 from supportpilot.commerce.servers import Fault
+from supportpilot.llm.base import LLMTurn
 from supportpilot.llm.rule_based import RuleBasedLLM
 from tests.conftest import ALICE, chat, confirm, query, stored_messages
 
@@ -149,3 +152,159 @@ async def test_routed_agents_can_refund_too(make_client, commerce):
     question = (await _refund(client))["confirmation"]
     await confirm(client, FRANK, question["thread_id"], "approve")
     assert len(commerce.ledger.refunds()) == 1
+
+
+class Scripted(RuleBasedLLM):
+    """Each step is the text of an answer, or the orders to call refund_order for."""
+
+    def __init__(self, *steps):
+        self.steps = list(steps)
+
+    async def respond(self, system, messages, tools, on_text, **kwargs):
+        step = self.steps.pop(0)
+        if isinstance(step, str):
+            on_text(step)
+            return LLMTurn(content=[{"type": "text", "text": step}], stop_reason="end_turn")
+        calls = [
+            {
+                "type": "tool_use",
+                "id": f"t_{uuid.uuid4().hex}",
+                "name": "refund_order",
+                "input": {"order_id": o},
+            }
+            for o in step
+        ]
+        return LLMTurn(content=calls, stop_reason="tool_use")
+
+
+GRACE = "cust_007"
+TWO = (["ORD-7001", "ORD-7002"], ["ORD-7002"], "Both are done.")  # one question at a time
+
+
+async def test_repeated_click_does_not_answer_the_next_question(make_client, commerce):
+    """Regression: the second click approved a refund that the customer had not seen."""
+    client, _ = await make_client(llm=Scripted(*TWO), agent_architecture="single")
+    first = (await chat(client, GRACE, "refund both", session_id="s"))["confirmation"]
+    answer = (first["thread_id"], "approve", first["action_id"])
+    resp = await confirm(client, GRACE, *answer)
+    second = resp.json()["confirmation"]
+    assert resp.json()["status"] == "confirmation_required" and second["order_id"] == "ORD-7002"
+    repeated = await confirm(client, GRACE, *answer)
+    assert repeated.status_code == 409 and repeated.json()["detail"]["error"] == "already_answered"
+    assert [r["order_ref"] for r in commerce.ledger.refunds()] == ["ORD-7001"]
+    # An answer that does not say which question it is about is refused as well.
+    body = {"thread_id": first["thread_id"], "decision": "approve"}
+    assert (await client.post("/confirm", json=body, headers={"X-User-Id": GRACE})).status_code == 422
+    assert (
+        await confirm(client, GRACE, first["thread_id"], "approve", second["action_id"])
+    ).status_code == 200
+    assert len(commerce.ledger.refunds()) == 2
+
+
+class Killed(BaseException):
+    pass
+
+
+async def _killed_while_sending(client, app, user, thread_id, monkeypatch):
+    """The refund is made, then the process is gone; later another one looks it up."""
+
+    async def dies(*args, **kwargs):
+        raise Killed
+
+    executor = app.state.ctx.executor
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_settle", dies)
+        with pytest.raises(BaseException):  # noqa: B017, PT011
+            await confirm(client, user, thread_id, "approve")
+    await query("UPDATE action_requests SET lease_until = now() - interval '1 s' WHERE status = 'executing'")
+    await executor.reconcile_once()
+
+
+@pytest.mark.parametrize("earlier", ["refused as a second change", "carrier was down"])
+async def test_crash_when_the_same_call_already_failed_in_the_turn(
+    make_client, commerce, monkeypatch, earlier
+):
+    """Regression: the record kept the first, failed call and never mentioned the refund that was made."""
+    if earlier.startswith("refused"):
+        client, app = await make_client(llm=Scripted(*TWO), agent_architecture="single")
+        user, order = GRACE, "ORD-7002"
+        question = (await chat(client, user, "refund both", session_id="s"))["confirmation"]
+        await confirm(client, user, question["thread_id"], "approve")
+    else:
+        llm = Scripted(["ORD-6001"], ["ORD-6001"], "Done.")
+        client, app = await make_client(llm=llm, agent_architecture="single")
+        user, order = FRANK, "ORD-6001"
+        commerce.faults.append(Fault("track_package", "error_before", times=2))
+        question = (await chat(client, user, "refund", session_id="s"))["confirmation"]
+    await _killed_while_sending(client, app, user, question["thread_id"], monkeypatch)
+    monkeypatch.setattr("supportpilot.recovery.MAY_BE_RUNNING", dt.timedelta(0))
+    [_, reply] = (await client.get("/sessions/s/messages", headers={"X-User-Id": user})).json()["messages"]
+    assert reply["actions"][-1] == f"refund_order(order_id={order}) succeeded"
+    assert "FAILED" in " ".join(reply["actions"][:-1])
+    assert "the order was refunded" in reply["content"] and "try again" not in reply["content"]
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_history_while_the_answer_about_a_no_is_written(make_client, commerce, decision):
+    """Regression: it went on asking to confirm a refund that was declined or rejected already."""
+    writing, go_on = asyncio.Event(), asyncio.Event()
+
+    class Slow(Scripted):
+        async def respond(self, *args, **kwargs):
+            if len(self.steps) == 1:
+                writing.set()
+                await go_on.wait()
+            return await super().respond(*args, **kwargs)
+
+    client, _ = await make_client(llm=Slow(["ORD-6001"], "Sorry."), agent_architecture="single")
+    question = (await chat(client, FRANK, "refund", session_id="s"))["confirmation"]
+    commerce.faults.append(Fault("create_refund", "decline"))
+    answering = asyncio.create_task(confirm(client, FRANK, question["thread_id"], decision))
+    await writing.wait()
+    [_, reply] = (await client.get("/sessions/s/messages", headers={"X-User-Id": FRANK})).json()["messages"]
+    go_on.set()
+    await answering
+    assert "still being written" in reply["content"] and "FAILED" in reply["actions"][0]
+
+
+async def test_error_after_sending_is_not_recorded_as_a_question(make_client, commerce, monkeypatch):
+    """The step breaks after the refund was sent, so the graph still stands at the question."""
+    client, app = await make_client(agent_architecture="single")
+    question = (await _refund(client))["confirmation"]
+
+    def broken(action):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(app.state.ctx.executor, "tool_result", broken)
+    with pytest.raises(RuntimeError):
+        await confirm(client, FRANK, question["thread_id"], "approve")
+    [_, reply] = await stored_messages("s")
+    assert reply["actions"] == [f"{LINE} succeeded"] and "the order was refunded" in reply["content"]
+
+
+async def test_no_memory_is_built_before_the_text_is_corrected(api, commerce):
+    client, app = api
+    question = (await _refund(client))["confirmation"]
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    await confirm(client, FRANK, question["thread_id"], "approve")
+    ctx = app.state.ctx
+    await ctx.executor.current(question["action_id"])  # known now, but the conversation still says "unknown"
+    assert await ctx.store.turns_between("s", after=0) == []
+    await ctx.executor.announce_results()
+    [turn] = await ctx.store.turns_between("s", after=0)
+    assert turn.actions == [f"{LINE} succeeded"]
+
+
+async def test_summary_made_meanwhile_is_corrected(api, commerce):
+    client, app = api
+    question = (await _refund(client))["confirmation"]
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    await confirm(client, FRANK, question["thread_id"], "approve")
+    await query("UPDATE action_requests SET created_at = now() - interval '2 hours'")
+    store = app.state.ctx.store
+    [turn] = await store.turns_between("s", after=0)  # after an hour it goes on without the result
+    await store.save_summary("s", "Refund of ORD-6001: being checked.", expected=0, through=turn.seq)
+    await _check_now(app)
+    summary = (await store.window("s")).summary
+    assert summary.startswith("Refund of ORD-6001: being checked.")
+    assert "[Update: the refund of $31.98 for ORD-6001" in summary

@@ -279,7 +279,9 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         writer({"type": "route", "intent": "agent"})
         return {**updates, "intent": "agent"}
 
-    async def _call(state: TurnState, name: str, args: dict[str, Any]) -> ToolResult:
+    async def _call(
+        state: TurnState, name: str, args: dict[str, Any], tool_call_id: str | None = None
+    ) -> ToolResult:
         """Run a tool that needs no confirmation."""
         if name not in TOOLS or TOOLS[name].risk == "read":
             return await deps.tools.call(name, args, user_id=state["user_id"])
@@ -290,6 +292,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             turn_id=state["turn_id"],
             tool=name,
             args=args,
+            tool_call_id=tool_call_id,
         )
         content, is_error = deps.executor.tool_result(action)
         return ToolResult(content, is_error)
@@ -345,7 +348,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                         _tool_result(call["id"], "Only one change can be confirmed at a time.", True)
                     )
                 continue
-            result = await _call(state, call["name"], call["input"])
+            result = await _call(state, call["name"], call["input"], call["id"])
             results.append(_tool_result(call["id"], result.content, result.is_error))
             if call["name"] == "search_policy" and not result.is_error:
                 retrieval = _add_search(retrieval, call["input"].get("query", ""), result.content)
@@ -387,6 +390,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             turn_id=state["turn_id"],
             tool=pending["name"],
             args=pending["input"],
+            tool_call_id=pending["tool_use_id"],
             expires_at=dt.datetime.fromtimestamp(pending["expires_at"], dt.UTC),
         )
         if action["status"] == "pending_confirmation":
@@ -397,9 +401,15 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         # NOTE: on resume LangGraph re-runs this node from the top, so everything
         # before interrupt() must be free of side effects.
         pending = state["pending_action"]
+        if "action_id" not in pending:  # paused by a version from before the executor
+            result = await deps.executor.result_before_upgrade(state["user_id"], pending["idempotency_key"])
+            return _answered(state, *result)
         action = await deps.executor.current(pending["action_id"])
         if action["status"] == "pending_confirmation":
-            decision = interrupt(pending["question"])
+            # The answer names the action it is about: a repeated click must not answer the next question.
+            decision, about = interrupt(pending["question"])
+            if about != action["id"]:
+                raise ValueError(f"an answer about {about} cannot confirm {action['id']}")
             action = await deps.executor.confirm(
                 action["id"], user_id=state["user_id"], approve=decision == "approve"
             )

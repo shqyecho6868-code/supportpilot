@@ -319,7 +319,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 374 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 393 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -356,7 +356,7 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 | Method | Path | Description |
 |---|---|---|
 | POST | `/chat` | `{message, session_id?}`; 429 over 10 messages a minute, 409 while the last one is being answered. Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
-| POST | `/confirm` | `{thread_id, decision: approve \| reject}` resumes a paused turn; 410 after `CONFIRMATION_TTL_SECONDS` |
+| POST | `/confirm` | `{thread_id, action_id, decision: approve \| reject}` answers one confirmation request; 409 if it was answered or replaced, 410 after `CONFIRMATION_TTL_SECONDS` |
 | GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
 | GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
 | GET | `/sessions/search?q=` | full-text search over their own messages |

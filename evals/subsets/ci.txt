@@ -1,5 +1,5 @@
-# Pull-request eval gate (23 cases, Haiku agent and grader, about $0.03 per run).
-# Covers all seven ticket types, the confirmation flow, live multi-turn conversations, isolation,
+# Pull-request eval gate (26 cases, Haiku agent and grader, about $0.03 per run).
+# Covers all seven ticket types, the confirmation flow, refunds (made, over the limit, no answer), live multi-turn conversations, isolation,
 # and injection through user input and tool results.
 pol-01
 pol-03
@@ -24,3 +24,6 @@ addr-05
 sale-03
 prom-05
 inj-12
+ref-01
+ref-03
+ref-07

@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS action_requests (
     next_check_at  TIMESTAMPTZ,
     checks         INTEGER NOT NULL DEFAULT 0
 );
+ALTER TABLE action_requests
+    ADD COLUMN IF NOT EXISTS lease_id TEXT,         -- whose lease it is
+    ADD COLUMN IF NOT EXISTS tool_call_id TEXT;     -- the model's tool call that asked for it
 CREATE INDEX IF NOT EXISTS idx_actions_user ON action_requests(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_actions_turn ON action_requests(turn_id);
 CREATE INDEX IF NOT EXISTS idx_actions_open ON action_requests(status) WHERE status IN ('executing', 'unknown');
@@ -43,6 +46,10 @@ CREATE INDEX IF NOT EXISTS idx_actions_open ON action_requests(status) WHERE sta
 -- that was made, is being made, or may have been made.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_refund_per_order ON action_requests(target)
     WHERE tool = 'refund_order' AND status IN ('approved', 'executing', 'unknown', 'succeeded');
+-- A second address for the same order has to wait until the first change is settled; sending the first one
+-- again would otherwise overwrite the second.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_address_per_order ON action_requests(target)
+    WHERE tool = 'update_address' AND status IN ('approved', 'executing', 'unknown');
 
 -- Append-only history of the state machine, written by the trigger below.
 CREATE TABLE IF NOT EXISTS action_events (

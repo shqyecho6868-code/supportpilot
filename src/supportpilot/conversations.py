@@ -24,7 +24,7 @@ from psycopg.types.json import Json
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.actions import FAILED_REPLY, being_checked, changes_made, resolve_lines
-from supportpilot.recovery import TurnRecovery
+from supportpilot.recovery import Outcome, TurnRecovery
 
 log = logging.getLogger(__name__)
 
@@ -75,9 +75,11 @@ _TURNS = """
 SELECT u.turn_seq, u.turn_id, u.content AS user_text, u.created_at,
        COALESCE(a.content, '') AS reply, COALESCE(a.actions, '[]') AS actions,
        COALESCE(a.status IN ('completed', 'failed'), FALSE) AND NOT EXISTS (
-           -- The result of a change is still being looked up. After an hour, go on without it.
+           -- The result of a change is still being looked up, or is known but not in the text yet. After
+           -- an hour, go on without it; resolve_actions corrects a summary that was made meanwhile.
            SELECT 1 FROM action_requests r WHERE r.turn_id = u.turn_id
-           AND r.status IN ('executing', 'unknown') AND r.created_at > now() - interval '1 hour') AS settled
+           AND (r.status IN ('executing', 'unknown') OR r.announce)
+           AND r.created_at > now() - interval '1 hour') AS settled
 FROM messages u
 LEFT JOIN messages a ON a.turn_id = u.turn_id AND a.role = 'assistant'
 WHERE u.role = 'user'
@@ -249,7 +251,9 @@ class ConversationStore:
                 log.warning("could not recover turn %s", row["turn_id"], exc_info=True)
 
     async def _recover_turn(self, row: dict[str, Any], stopped: bool) -> None:
-        found = await self._recovery.outcome(row["turn_id"], abandoned=row["abandoned"], stopped=stopped)
+        found = await self._recovery.outcome(
+            row["user_id"], row["turn_id"], abandoned=row["abandoned"], stopped=stopped
+        )
         if found.status == "awaiting_confirmation" and (not found.reply or found.actions == row["actions"]):
             return
         async with self._pool.connection() as conn, conn.transaction():
@@ -282,6 +286,10 @@ class ConversationStore:
                     "UPDATE conversations SET version = version + 1 WHERE id = %s", (row["session_id"],)
                 )
 
+    async def what_happened(self, user_id: str, turn_id: str) -> Outcome:
+        """The true state of a turn that this process has just given up."""
+        return await self._recovery.outcome(user_id, turn_id, abandoned=False, stopped=True)
+
     async def resolve_actions(self, turn_id: str) -> None:
         """The result of a change became known: correct the turn that said it was still being checked."""
         async with self._pool.connection() as conn, conn.transaction():
@@ -293,7 +301,8 @@ class ConversationStore:
             if (conversation := await cur.fetchone()) is None:
                 return
             cur = await conn.execute(
-                "SELECT content, actions FROM messages WHERE turn_id = %s AND role = 'assistant'", (turn_id,)
+                "SELECT content, actions, turn_seq FROM messages WHERE turn_id = %s AND role = 'assistant'",
+                (turn_id,),
             )
             reply = await cur.fetchone()
             if reply is None:
@@ -305,6 +314,12 @@ class ConversationStore:
                 "UPDATE messages SET content = %s, actions = %s, updated_at = now() "
                 "WHERE turn_id = %s AND role = 'assistant'",
                 (text, Json(actions), turn_id),
+            )
+            # A summary that already covers the turn says "unknown": the model no longer sees the message.
+            await conn.execute(
+                "UPDATE conversation_summaries SET content = content || %s, updated_at = now() "
+                "WHERE session_id = %s AND covered_through >= %s",
+                (text.removeprefix(reply["content"]), conversation["id"], reply["turn_seq"]),
             )
             await conn.execute(
                 "UPDATE conversations SET version = version + 1 WHERE id = %s", (conversation["id"],)

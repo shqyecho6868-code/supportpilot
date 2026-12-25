@@ -247,7 +247,7 @@ async def test_graph_rejects_an_approval_that_arrives_after_expiry(make_client):
     client, app = await make_client(confirmation_ttl_seconds=0)
     turn = await chat(client, ALICE, CHANGE_1001)
     config = {"configurable": {"thread_id": turn["confirmation"]["thread_id"]}}
-    await app.state.ctx.graph.ainvoke(Command(resume="approve"), config)
+    await app.state.ctx.graph.ainvoke(Command(resume=["approve", turn["confirmation"]["action_id"]]), config)
     assert (await fetch_order("ORD-1001"))["address_events"] == 0
 
 

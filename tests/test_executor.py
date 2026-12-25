@@ -5,6 +5,7 @@ import datetime as dt
 import os
 import random
 import uuid
+from types import SimpleNamespace
 
 import psycopg
 import pytest
@@ -14,7 +15,8 @@ from supportpilot.commerce.servers import FAULT_MODES, Fault
 from supportpilot.conversations import ConversationStore
 from supportpilot.executor import Executor, ExecutorConfig
 from supportpilot.handlers import build_handlers
-from tests.conftest import ALICE, BOB, query
+from supportpilot.tools import ToolResult
+from tests.conftest import ALICE, BOB, fetch_order, query
 
 FRANK, GRACE = "cust_006", "cust_007"  # their packages are lost
 ADDRESS = {"street": "1 Main St", "city": "Austin", "state": "TX", "postal_code": "78701", "country": "US"}
@@ -259,6 +261,37 @@ async def test_provider_down_before_the_question(executor, remote, commerce):
     assert not action["needs_human"] and await _tickets() == []
 
 
+async def test_slow_sender_does_not_overrule_the_one_who_took_over(make_executor, commerce, monkeypatch):
+    """The first sender stalls past its lease, another one sends (and gets no answer), then the first
+    cannot connect: "never sent" is true for its own attempt only."""
+    slow, other = make_executor(), make_executor()
+    action = await _ask(slow)
+    stalled, go_on = asyncio.Event(), asyncio.Event()
+
+    async def stalls(*args, **kwargs):
+        stalled.set()
+        await go_on.wait()
+        return ToolResult('{"status": "not_sent"}', False)
+
+    monkeypatch.setattr(slow, "_gateway", SimpleNamespace(call=stalls))
+    sending = asyncio.create_task(_yes(slow, action))
+    await stalled.wait()
+    await query("UPDATE action_requests SET lease_until = now() - interval '1 s'")
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    await other.reconcile_once()
+    go_on.set()
+    assert (await sending)["status"] == "unknown"
+    assert (await _settle(other, action))["status"] == "succeeded" and len(commerce.ledger.refunds()) == 1
+
+
+async def test_thousands_of_checks_later_the_result_is_still_accepted(make_executor, commerce):
+    executor = make_executor(ExecutorConfig())  # the real, fractional waiting times
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    action = await _yes(executor, await _ask(executor))
+    await query("UPDATE action_requests SET checks = 5000")
+    assert (await _settle(executor, action, rounds=1))["status"] == "succeeded"
+
+
 # --- limits and humans --------------------------------------------------------------------------------
 
 
@@ -430,11 +463,96 @@ async def test_crash_before_the_ticket_is_made_up_for(executor, monkeypatch):
         patch.setattr(executor, "_with_ticket", no_ticket)
         action = await _ask(executor, "ORD-6002")
     assert action["ticket_id"] is None
-    await query("ALTER TABLE action_requests DISABLE TRIGGER trg_action_request")
-    await query("UPDATE action_requests SET created_at = now() - interval '1 hour'")
-    await query("ALTER TABLE action_requests ENABLE TRIGGER trg_action_request")
+    await query("UPDATE action_requests SET finished_at = now() - interval '1 hour'")
     await executor.finish_handovers()
     assert (await executor.get(action["id"]))["ticket_id"] == (await _tickets())[0]["id"]
+
+
+async def test_crashing_ticket_tool_is_tried_again_until_a_human_knows(executor):
+    """Regression: one database error while opening the ticket, and nobody was ever told."""
+    await query("ALTER SEQUENCE ticket_seq RENAME TO broken")
+    action = await _ask(executor, "ORD-6002")
+    content, _ = executor.tool_result(action)
+    assert action["ticket_id"] is None and "being passed on to a human agent" in content
+    await query("ALTER SEQUENCE broken RENAME TO ticket_seq")
+    await query("UPDATE action_requests SET next_check_at = now()")
+    await query("UPDATE action_requests SET finished_at = now() - interval '1 hour' WHERE status = 'denied'")
+    await executor.reconcile_once()
+    await query("UPDATE action_requests SET next_check_at = now() WHERE status = 'denied'")
+    await executor.finish_handovers()
+    [ticket] = await _tickets()
+    assert (await executor.get(action["id"]))["ticket_id"] == ticket["id"]
+
+
+async def test_opening_the_same_ticket_from_two_places(make_executor, commerce, monkeypatch):
+    """Regression: the poller and the request opened it at once, and one of them crashed."""
+    here, poller = make_executor(), make_executor()
+
+    async def later(action):
+        return action
+
+    with monkeypatch.context() as patch:
+        patch.setattr(here, "_with_ticket", later)
+        action = await _ask(here, "ORD-6002")
+    await query("UPDATE action_requests SET finished_at = now() - interval '1 hour'")
+    await asyncio.gather(*(e._with_ticket(action) for e in (here, poller, here, poller)))
+    await poller.finish_handovers()
+    assert len(await _tickets()) == 1 and (await here.get(action["id"]))["ticket_id"]
+
+
+async def test_newer_address_waits_for_an_open_one(executor, monkeypatch):
+    """Regression: the older change was sent again later and overwrote the newer one."""
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(*args, **kwargs):
+        raise Killed
+
+    old = await _ask(executor, "ORD-1001", ALICE, tool="update_address", **ADDRESS)
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_send", dies)  # after "executing" was committed, before the tool ran
+        with pytest.raises(Killed):
+            await _yes(executor, old)
+    new = {**ADDRESS, "street": "2 New St"}
+    refused = await _ask(executor, "ORD-1001", ALICE, tool="update_address", **new)
+    assert refused["code"] == "change_in_progress"
+    await query("UPDATE action_requests SET lease_until = now() - interval '1 s' WHERE status = 'executing'")
+    await executor.reconcile_once()
+    await _yes(executor, await _ask(executor, "ORD-1001", ALICE, tool="update_address", **new))
+    assert (await fetch_order("ORD-1001"))["address"]["street"] == "2 New St"
+
+
+async def test_ticket_is_sent_even_if_the_process_died_right_after_recording_it(executor, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    async def dies(*args, **kwargs):
+        raise Killed
+
+    args = {"subject": "a", "description": "b"}
+    with monkeypatch.context() as patch:
+        patch.setattr(executor, "_send", dies)
+        with pytest.raises(Killed):
+            await executor.run(
+                "act_x", user_id=ALICE, session_id="s", turn_id="t", tool="create_ticket", args=args
+            )
+    await query("UPDATE action_requests SET lease_until = now() - interval '1 s'")
+    await executor.reconcile_once()
+    assert (await executor.get("act_x"))["status"] == "succeeded" and len(await _tickets()) == 1
+
+
+async def test_only_one_refund_is_the_trial_after_a_pause(make_executor, commerce):
+    executor = make_executor(breaker_failures=2, breaker_seconds=0.3)
+    commerce.faults.append(Fault("create_refund", "hang_before", times=2))
+    for order in ("ORD-7001", "ORD-7003"):
+        await _yes(executor, await _ask(executor, order, GRACE))
+    await asyncio.sleep(0.4)
+    questions = [await _ask(executor), await _ask(executor, "ORD-7002", GRACE)]
+    commerce.faults.append(Fault("create_refund", "hang_before"))
+    results = await asyncio.gather(*(_yes(executor, q) for q in questions))
+    assert commerce.calls.count("create_refund") == 3
+    assert sorted(r["status"] for r in results) == ["denied", "unknown"]
 
 
 # --- anything at any time ------------------------------------------------------------------------------

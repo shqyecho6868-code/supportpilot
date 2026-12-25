@@ -91,7 +91,7 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
         )
         events = dict(parse_sse(resp.text))
         assert "confirmation_required" in events, resp.text
-        thread_id = events["confirmation_required"]["thread_id"]
+        question = events["confirmation_required"]
 
         server.kill()
         assert (await fetch_order("ORD-1001"))["address_events"] == 0
@@ -99,7 +99,7 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
         resp = await _post(
             server,
             "/confirm",
-            json={"thread_id": thread_id, "decision": "approve"},
+            json={**{k: question[k] for k in ("thread_id", "action_id")}, "decision": "approve"},
             headers={"X-User-Id": ALICE},
             timeout=120,
         )
