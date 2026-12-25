@@ -138,7 +138,7 @@ async def test_crash_after_the_memories_were_written_does_not_write_them_twice(p
             raise asyncio.CancelledError  # the process goes away before the position is saved
 
     memory = DiesAfterWriting({})
-    store, extractor = _extractor(pool, memory, lease_seconds=0.2)
+    store, extractor = _extractor(pool, memory, lease_seconds=1)
     await _say(store, "s", "a")
     with pytest.raises(asyncio.CancelledError):
         await extractor.run_once()
@@ -147,7 +147,7 @@ async def test_crash_after_the_memories_were_written_does_not_write_them_twice(p
     healthy.remembered = memory.remembered
     _, other = _extractor(pool, healthy)
     assert not await other.run_once()  # still leased
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(1.1)
     await _drain(other)
     assert _texts(healthy) == ["a", "b"]
 

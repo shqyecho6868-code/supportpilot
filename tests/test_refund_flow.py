@@ -329,3 +329,60 @@ async def test_agent_is_told_that_the_customer_confirmed(make_client):
     question = (await _refund(client))["confirmation"]
     await confirm(client, FRANK, question["thread_id"], "approve")
     assert "confirmed_by" in seen[-1]
+
+
+@pytest.mark.parametrize(("first", "then", "refunds"), [("approve", "reject", 0), ("reject", "approve", 1)])
+@pytest.mark.parametrize("breaks", ["before the decision is stored", "lost database connection"])
+async def test_changing_ones_mind_after_an_error(
+    make_client, commerce, monkeypatch, first, then, refunds, breaks
+):
+    """Regression: LangGraph keeps the value a failed step was resumed with and returned the old answer, so
+    the refund was made although the customer had said no."""
+    client, app = await make_client(agent_architecture="single")
+    question = (await _refund(client))["confirmation"]
+    answer = (client, FRANK, question["thread_id"])
+    executor = app.state.ctx.executor
+    if breaks.startswith("before"):
+
+        async def broken(*args):
+            raise RuntimeError("database is restarting")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "_lock_customer", broken)
+            with pytest.raises(RuntimeError):
+                await confirm(*answer, first)
+    else:
+        async with app.state.ctx.pool.connection() as other, other.transaction():
+            await executor._lock_customer(other, FRANK)
+            waiting = asyncio.create_task(confirm(*answer, first))
+            killed = []
+            while not killed:
+                await asyncio.sleep(0.05)
+                killed = await query(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND datname = current_database() AND query LIKE '%%pg_advisory_xact_lock%%'"
+                )
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                await waiting
+    [_, reply] = await stored_messages("s")
+    assert reply["status"] == "awaiting_confirmation"  # still open: the first answer was not taken
+    resp = await confirm(*answer, then)
+    assert resp.status_code == 200
+    assert len(commerce.ledger.refunds()) == refunds
+    assert (await executor.get(question["action_id"]))["status"] == ("succeeded" if refunds else "rejected")
+
+
+async def test_internal_notes_are_not_shown_to_the_customer(api, commerce):
+    client, app = api
+    question = (await _refund(client))["confirmation"]
+    commerce.faults.append(Fault("create_refund", "hang_before"))
+    await confirm(client, FRANK, question["thread_id"], "approve")
+    commerce.faults.append(Fault("get_refund", "error_before", times=9))
+    await query("UPDATE action_requests SET started_at = now() - interval '1 hour'")
+    await _check_now(app)
+    actions = (await client.get("/actions", headers={"X-User-Id": FRANK})).json()["actions"]
+    [action] = [a for a in actions if a["tool"] == "refund_order"]
+    assert action["status"] == "unknown" and action["ticket_id"]
+    assert "by hand" not in str(actions)
+    [ticket] = await query("SELECT description FROM tickets")
+    assert question["action_id"] in ticket["description"] and "by hand" in ticket["description"]

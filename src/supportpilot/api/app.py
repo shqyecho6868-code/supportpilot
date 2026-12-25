@@ -21,7 +21,6 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.types import Command
 from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -50,7 +49,7 @@ from supportpilot.conversations import ConversationStore, SessionOwnershipError
 from supportpilot.db import create_pool, ensure_schema
 from supportpilot.executor import Executor, ExecutorConfig
 from supportpilot.extraction import IdleExtractor
-from supportpilot.graph import GraphDeps, build_graph
+from supportpilot.graph import GraphDeps, answer_question, build_graph
 from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.limits import Busy, Lock, seconds_to_wait
@@ -535,7 +534,7 @@ def create_app(
             # A request that has expired or was replaced is resumed too, so the turn ends cleanly and the
             # conversation says so. The executor decides, not the client's clock.
             try:
-                await ctx.graph.ainvoke(Command(resume=[body.decision, action_id]), config)
+                await answer_question(ctx.graph, ctx.executor, config, approve=body.decision == "approve")
                 await finish_turn(
                     ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
                 )

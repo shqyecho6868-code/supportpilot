@@ -140,13 +140,21 @@ class Executor:
         action = await self.get(action_id)
         if action is None or action["status"] not in OPEN:
             return action
-        try:
-            outcome = await self._handlers[action["tool"]].look_up(action)
-        except RemoteError:
-            return action
+        outcome = await self._look_up(action)
         if outcome is None or outcome.status == "unknown":
             return action
         return await self._settle(action, outcome)
+
+    async def _look_up(self, action: Action) -> Outcome | None:
+        """Whatever goes wrong while asking, or cannot be understood, leaves the result unknown."""
+        try:
+            return await self._handlers[action["tool"]].look_up(action)
+        except RemoteError as exc:
+            log.info("cannot look up action %s: %s", action["id"], exc)
+            return Outcome("unknown", code="provider_unreachable")
+        except Exception:  # noqa: BLE001 - e.g. an answer in a shape nobody expected
+            log.exception("cannot understand what is known about action %s", action["id"])
+            return Outcome("unknown", code="unreadable_answer")
 
     async def list(self, user_id: str, *, limit: int = 50) -> list[Action]:
         async with self._pool.connection() as conn:
@@ -243,7 +251,7 @@ class Executor:
         if action is None or action["user_id"] != user_id:
             raise LookupError(action_id)
         if action["status"] != "pending_confirmation":
-            return action
+            return await self.current(action_id)
         handler = self._handlers[action["tool"]]
         facts = await handler.gather(user_id, action["args"]) if approve else None
         started = None
@@ -417,11 +425,23 @@ class Executor:
         If that does not work now, ``finish_handovers`` tries again until a human has it."""
         if not action["needs_human"] or action["ticket_id"]:
             return action
+        settled = action["status"] == "succeeded" or (
+            action["status"] == "failed" and action["code"] != "never_arrived"
+        )
+        if settled and await self.get(f"{action['id']}:ticket") is None:
+            # A human was needed only as long as the result was unknown, and nobody was told yet.
+            async with self._pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE action_requests SET needs_human = FALSE WHERE id = %s",
+                    (action["id"],),
+                )
+            return {**action, "needs_human": False}
         terms = json.dumps(action["terms"]) if action["terms"] else "none"
+        why = action["staff_note"] or action["message"] or "The result is not known."
         text = {
             "subject": f"{action['tool']} {action['target']} needs a human decision".replace("  ", " "),
             "description": (
-                f"{action['message']}\nReason: {action['code']}. Action: {action['id']} "
+                f"{why}\nReason: {action['code']}. Action: {action['id']} "
                 f"({action['status']}). Terms: {terms}. Conversation: {action['session_id']}."
             ),
         }
@@ -448,16 +468,20 @@ class Executor:
                 )
             return action
         async with self._pool.connection() as conn:
+            # If the result became known while the ticket was on its way, the ticket has to say so.
             await conn.execute(
-                "UPDATE action_requests SET ticket_id = %s WHERE id = %s", (ticket_id, action["id"])
+                "UPDATE action_requests SET ticket_id = %s, announce = announce OR (staff_note IS NOT NULL "
+                "AND status IN ('succeeded', 'failed') AND code IS DISTINCT FROM 'never_arrived') "
+                "WHERE id = %s",
+                (ticket_id, action["id"]),
             )
         return {**action, "ticket_id": ticket_id}
 
-    async def _need_human(self, action: Action, message: str) -> Action:
+    async def _need_human(self, action: Action, note: str) -> Action:
         async with self._pool.connection() as conn:
             await conn.execute(
-                "UPDATE action_requests SET needs_human = TRUE, message = %s WHERE id = %s",
-                (message, action["id"]),
+                "UPDATE action_requests SET needs_human = TRUE, staff_note = %s WHERE id = %s",
+                (note, action["id"]),
             )
         return await self._with_ticket(await self.get(action["id"]))
 
@@ -523,12 +547,7 @@ class Executor:
         return True
 
     async def _reconcile(self, action: Action, age: float) -> Action:
-        handler = self._handlers[action["tool"]]
-        try:
-            outcome = await handler.look_up(action)
-        except RemoteError as exc:
-            log.info("cannot look up action %s: %s", action["id"], exc)
-            outcome = Outcome("unknown", code="provider_unreachable")
+        outcome = await self._look_up(action)
         if outcome is not None:
             action = await self._settle(action, outcome)
         elif age <= self._config.resend_within_seconds:

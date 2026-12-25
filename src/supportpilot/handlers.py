@@ -155,18 +155,15 @@ class RefundHandler:
                 )
                 shipment = found["shipment"]
                 payment = (await self.remote.payments.read("get_payment", {"order_ref": order_id}))["payment"]
-        except RemoteError:
+            shipment = Shipment.parse(shipment) if shipment else None
+        except (RemoteError, KeyError, TypeError, ValueError):  # no answer, or none that can be read
             return Decision(
                 "deny",
                 "facts_unavailable",
                 "The carrier or the payment provider cannot be reached, so this cannot be checked right "
                 "now. Nothing was done. The customer can try again in a few minutes.",
             )
-        return {
-            "order": order,
-            "shipment": Shipment.parse(shipment) if shipment else None,
-            "payment": payment,
-        }
+        return {"order": order, "shipment": shipment, "payment": payment}
 
     async def decide(
         self, conn: AsyncConnection, action: Action, facts: dict[str, Any] | Decision

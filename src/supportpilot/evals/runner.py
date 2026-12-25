@@ -15,7 +15,6 @@ from typing import Any
 
 import psycopg
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
 from psycopg import sql
 from redis.asyncio import Redis
 
@@ -25,7 +24,7 @@ from supportpilot.db import create_pool, reset_database
 from supportpilot.evals.cases import Case
 from supportpilot.evals.judges import raise_if_fatal
 from supportpilot.executor import Executor
-from supportpilot.graph import GraphDeps, build_graph
+from supportpilot.graph import GraphDeps, answer_question, build_graph
 from supportpilot.graph.builder import _rewrite_input, _sources_message, cited_sources
 from supportpilot.graph.prompts import KNOWLEDGE_AGENT_PROMPT, QUERY_REWRITE_PROMPT
 from supportpilot.handlers import build_handlers
@@ -221,7 +220,7 @@ class AgentRunner:
                     break
                 confirmation = state.interrupts[0].value
                 resumed = time.monotonic()
-                await graph.ainvoke(Command(resume=["approve", confirmation["action_id"]]), config)
+                await answer_question(graph, executor, config, approve=True)
                 seconds += time.monotonic() - resumed
                 state = await graph.aget_state(config)
             values = state.values

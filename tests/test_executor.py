@@ -168,11 +168,11 @@ async def test_lost_answer_is_unknown_until_it_is_looked_up(executor, commerce, 
 async def test_request_that_arrives_after_it_was_sent_again(executor, commerce):
     """ "The provider does not know it" is no proof: the first request was still on its way."""
     action = await _ask(executor)
-    commerce.faults.append(Fault("create_refund", "late", seconds=0.8))
+    commerce.faults.append(Fault("create_refund", "late", seconds=2))
     assert (await _yes(executor, action))["status"] == "unknown"
     assert commerce.ledger.refunds() == []
     assert (await _settle(executor, action, rounds=1))["status"] == "succeeded"
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(1.8)
     assert commerce.calls.count("create_refund") == 2 and len(commerce.ledger.refunds()) == 1
 
 
@@ -553,6 +553,82 @@ async def test_only_one_refund_is_the_trial_after_a_pause(make_executor, commerc
     results = await asyncio.gather(*(_yes(executor, q) for q in questions))
     assert commerce.calls.count("create_refund") == 3
     assert sorted(r["status"] for r in results) == ["denied", "unknown"]
+
+
+@pytest.mark.parametrize("answer", [{"unexpected": 1}, {"refund": {"id": "re_1"}}, {"refund": "?"}])
+async def test_unreadable_answer_still_reaches_a_human(make_executor, commerce, remote, answer):
+    """Regression: only connection errors were expected, so the hand-over behind them was never reached."""
+    executor = make_executor(ExecutorConfig(first_check_seconds=0, human_after_seconds=0))
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    action = await _yes(executor, await _ask(executor))
+    real = remote.payments.read
+
+    async def strange(tool, args):
+        return answer if tool == "get_refund" else await real(tool, args)
+
+    remote.payments.read = strange
+    assert (await executor.current(action["id"]))["status"] == "unknown"
+    action = await _settle(executor, action, rounds=1)
+    assert action["status"] == "unknown" and action["ticket_id"]
+    remote.payments.read = real
+    assert (await _settle(executor, action))["status"] == "succeeded"
+
+
+async def test_late_ticket_about_a_result_that_is_known_by_now(make_executor, commerce):
+    """Regression: the ticket could not be opened at first; later it asked a human to look into a refund
+    that had long been settled."""
+    executor = make_executor(ExecutorConfig(first_check_seconds=0, human_after_seconds=0, lease_seconds=0))
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    action = await _yes(executor, await _ask(executor))
+    commerce.faults.append(Fault("get_refund", "error_before", times=2))
+    await query("ALTER SEQUENCE ticket_seq RENAME TO broken")
+    await query("UPDATE action_requests SET next_check_at = now()")
+    await executor.reconcile_once()
+    await query("ALTER SEQUENCE broken RENAME TO ticket_seq")
+    assert (await executor.get(action["id"]))["ticket_id"] is None
+    assert (await executor.current(action["id"]))["status"] == "succeeded"
+    await executor.finish_handovers()
+    # The ticket had been written already; it is opened, and says that there is nothing left to do.
+    await query("UPDATE action_requests SET next_check_at = NULL, finished_at = now() - interval '1 hour'")
+    await executor.reconcile_once()
+    await query("UPDATE action_requests SET next_check_at = NULL")
+    await executor.finish_handovers()
+    await executor.announce_results()
+    [ticket] = await _tickets()
+    assert "not known" in ticket["description"]
+    assert "Settled by the system: the refund of $31.98" in ticket["description"]
+
+
+async def test_no_ticket_if_the_result_came_before_anyone_wrote_one(executor, commerce):
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    action = await _yes(executor, await _ask(executor))
+    await query("UPDATE action_requests SET needs_human = TRUE, staff_note = 'look for it by hand'")
+    await executor.current(action["id"])
+    await query("UPDATE action_requests SET finished_at = now() - interval '1 hour'")
+    await executor.finish_handovers()
+    assert await _tickets() == [] and not (await executor.get(action["id"]))["needs_human"]
+
+
+async def test_unreadable_facts_change_nothing(executor, commerce, remote):
+    async def strange(tool, args):
+        return {"shipment": {"status": "in_transit"}}
+
+    remote.carrier.read = strange
+    action = await _ask(executor)
+    assert (action["status"], action["code"]) == ("denied", "facts_unavailable")
+
+
+async def test_ticket_opened_while_the_result_arrives_says_so(executor, commerce):
+    commerce.faults.append(Fault("create_refund", "hang_after"))
+    action = await _yes(executor, await _ask(executor))
+    await query("UPDATE action_requests SET needs_human = TRUE, staff_note = 'look for it by hand'")
+    stale = await executor.get(action["id"])
+    await executor.current(action["id"])
+    await executor.announce_results()
+    await executor._with_ticket(stale)
+    await executor.announce_results()
+    [ticket] = await _tickets()
+    assert "Settled by the system: the refund of $31.98" in ticket["description"]
 
 
 # --- anything at any time ------------------------------------------------------------------------------

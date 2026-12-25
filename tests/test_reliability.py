@@ -242,13 +242,26 @@ async def test_expired_turn_is_recorded_in_memory(make_client):
     assert "FAILED: The confirmation request expired" in history[1]["actions"][-1]
 
 
-async def test_graph_rejects_an_approval_that_arrives_after_expiry(make_client):
-    """The confirm node re-checks the expiry itself, so a stale approve cannot slip past the API check."""
+async def test_approval_that_arrives_after_expiry_is_refused_by_the_executor(make_client):
+    """The executor checks the expiry itself, whoever brings the answer."""
     client, app = await make_client(confirmation_ttl_seconds=0)
     turn = await chat(client, ALICE, CHANGE_1001)
-    config = {"configurable": {"thread_id": turn["confirmation"]["thread_id"]}}
-    await app.state.ctx.graph.ainvoke(Command(resume=["approve", turn["confirmation"]["action_id"]]), config)
+    action_id = turn["confirmation"]["action_id"]
+    action = await app.state.ctx.executor.confirm(action_id, user_id=ALICE, approve=True)
+    assert action["status"] == "expired"
     assert (await fetch_order("ORD-1001"))["address_events"] == 0
+
+
+async def test_resuming_the_graph_is_not_an_approval(make_client):
+    """Only the executor takes answers: resuming the turn by itself changes nothing."""
+    client, app = await make_client()
+    turn = await chat(client, ALICE, CHANGE_1001)
+    config = {"configurable": {"thread_id": turn["confirmation"]["thread_id"]}}
+    with pytest.raises(RuntimeError, match="without an answer"):
+        await app.state.ctx.graph.ainvoke(Command(resume="approve"), config)
+    assert (await fetch_order("ORD-1001"))["address_events"] == 0
+    resp = await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")  # still answerable
+    assert resp.status_code == 200 and (await fetch_order("ORD-1001"))["address_events"] == 1
 
 
 async def test_confirmation_within_ttl_still_works(make_client):

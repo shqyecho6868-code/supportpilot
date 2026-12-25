@@ -17,9 +17,10 @@ Before routing, the router screens the customer's message with the injection gua
 long-term memories; both reach the agents as per-turn system context.
 
 Changes never run in the agent node. ``propose`` records the change and lets the policy decide; if the
-customer has to agree, ``confirm`` pauses the graph with interrupt() and then has the executor carry it
-out. Because the graph is checkpointed to Postgres, a paused turn survives a process restart and resumes
-from /confirm. ``executor.py`` explains what happens when something breaks in between.
+customer has to agree, ``confirm`` pauses the graph with interrupt(). The answer goes to the executor and
+not through the graph (``answer_question``), which then goes on with what became of the change. Because
+the graph is checkpointed to Postgres, a paused turn survives a process restart and resumes from /confirm.
+``executor.py`` explains what happens when something breaks in between.
 """
 
 import datetime as dt
@@ -34,7 +35,7 @@ from typing import Any, Literal
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 
 from supportpilot.actions import action_log
 from supportpilot.executor import Executor
@@ -237,6 +238,16 @@ def _grade_input(question: str, queries: list[str], hits: list[dict[str, Any]]) 
     ]
 
 
+async def answer_question(graph, executor: Executor, config: dict[str, Any], *, approve: bool) -> None:
+    """Give the customer's answer to the question a turn is paused at, and let the turn go on.
+
+    The executor stores the answer and carries the action out; if that fails, nothing was answered."""
+    state = await graph.aget_state(config)
+    if action_id := state.interrupts[0].value.get("action_id"):  # none before the executor existed
+        await executor.confirm(action_id, user_id=state.values["user_id"], approve=approve)
+    await graph.ainvoke(Command(resume=True), config)
+
+
 def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     tracer = get_tracer()
 
@@ -404,16 +415,13 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if "action_id" not in pending:  # paused by a version from before the executor
             result = await deps.executor.result_before_upgrade(state["user_id"], pending["idempotency_key"])
             return _answered(state, *result)
-        action = await deps.executor.current(pending["action_id"])
+        action = await deps.executor.get(pending["action_id"])
         if action["status"] == "pending_confirmation":
-            # The answer names the action it is about: a repeated click must not answer the next question.
-            decision, about = interrupt(pending["question"])
-            if about != action["id"]:
-                raise ValueError(f"an answer about {about} cannot confirm {action['id']}")
-            action = await deps.executor.confirm(
-                action["id"], user_id=state["user_id"], approve=decision == "approve"
-            )
-        # Otherwise it was answered before: the process died after carrying it out, or it has expired.
+            # The value it is resumed with is not the customer's answer. LangGraph keeps that value if this
+            # step fails and returns it again next time, whatever the customer says then. The answer is in
+            # action_requests before the graph is resumed (see answer_question).
+            interrupt(pending["question"])
+            raise RuntimeError(f"resumed without an answer about {action['id']}")
         content, is_error = deps.executor.tool_result(action)
         get_stream_writer()({"type": "action_result", "status": action["status"], "is_error": is_error})
         return _answered(state, content, is_error)

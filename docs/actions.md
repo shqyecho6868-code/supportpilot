@@ -79,7 +79,10 @@ A trigger in Postgres (`db/init/06_actions.sql`) refuses every other transition,
 6. **A unique index** allows one refund per order that was made or may have been made. It holds even if
    the code above it is wrong.
 7. **An answer names its question.** `/confirm` carries the `action_id` of the request it answers. A
-   repeated click cannot approve the next question of the same turn, which the customer has not seen.
+   repeated click cannot approve the next question of the same turn, which the customer has not seen. The
+   answer is stored by the executor before the graph goes on, and never travels through LangGraph: it keeps
+   the value a failed step was resumed with and returns it again, so a "yes" that failed would have beaten
+   the "no" that followed.
 8. **"Never sent" only counts from whoever holds the lease.** A process that was too slow cannot overrule
    the one that took over and may have sent the request.
 

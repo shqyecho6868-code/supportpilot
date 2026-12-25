@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS action_requests (
 );
 ALTER TABLE action_requests
     ADD COLUMN IF NOT EXISTS lease_id TEXT,         -- whose lease it is
-    ADD COLUMN IF NOT EXISTS tool_call_id TEXT;     -- the model's tool call that asked for it
+    ADD COLUMN IF NOT EXISTS tool_call_id TEXT,     -- the model's tool call that asked for it
+    ADD COLUMN IF NOT EXISTS staff_note TEXT;       -- for the human who takes over, never for the customer
 CREATE INDEX IF NOT EXISTS idx_actions_user ON action_requests(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_actions_turn ON action_requests(turn_id);
 CREATE INDEX IF NOT EXISTS idx_actions_open ON action_requests(status) WHERE status IN ('executing', 'unknown');
