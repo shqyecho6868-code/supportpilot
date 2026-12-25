@@ -117,8 +117,10 @@ flowchart LR
         rrf --> rerank["Rerank: bge-reranker-v2-m3"]
         rerank --> chunks["Top 5 chunks with Contextual Retrieval context"]
     end
-    api <--> shortterm[("Redis: short-term memory")]
-    api <-->|"extraction after the reply, cached prompt"| longterm[("mem0 on pgvector: long-term memory")]
+    api <-->|"every message, rolling summary"| conv[("Postgres: conversations")]
+    conv -.->|"copy of the window"| shortterm[("Redis")]
+    conv -->|"once the conversation is idle"| longterm[("mem0 on pgvector: long-term memory")]
+    conv -->|"daily job"| profile[("Postgres: daily notes, facts, profile")]
     graph -.->|"every call, tool and decision"| langfuse["Langfuse traces"]
 ```
 
@@ -135,8 +137,16 @@ flowchart LR
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
   `[Document § Section]`. Details: [docs/retrieval.md](docs/retrieval.md).
-- **Memory:** recent turns in Redis; durable customer facts in mem0, extracted after the reply with
-  a cached prompt and recalled as unverified context.
+- **Conversations live in Postgres.** The customer's message is stored before the model is called,
+  and a turn has one reply row however it ends. The model sees a rolling summary plus the recent
+  messages in full: past 30 messages the oldest are summarized in the background until 20 are left.
+  Redis only holds a copy of that window (one hour), tagged with the conversation's version, so it can
+  be flushed at any time.
+- **Long-term memory** has three parts. mem0 keeps loose memories, extracted once a conversation has
+  been idle for 30 minutes (or when the customer opens a new one). `customer_facts` keeps a few
+  single-valued fields with validity dates: a new home address closes the old one instead of
+  overwriting it. A daily job writes a note per active customer and merges it into a short profile.
+  When sources disagree the newer statement wins; all of it is background, never instructions.
 - **Reliability:** timeouts, retries with backoff, fallback to Haiku on errors, the API's
   server-side fallback when Sonnet declines a request for policy reasons, a conversation token
   limit that hands over to a human, and tickets for anything only a human can do.
@@ -276,6 +286,8 @@ and indexes the policy documents, so it takes a few minutes.
 | `AGENT_ARCHITECTURE` | `single` | `single`: one agent with every tool; `routed`: router + specialist agents |
 | `AGENTIC_RAG` | `false` | decide / grade / re-search loop for the routed knowledge agent |
 | `LONG_TERM_MEMORY` | `true` | mem0 memory across sessions |
+| `LONG_TERM_MEMORY_TRIGGER`, `SESSION_IDLE_SECONDS` | `session_idle`, `1800` | extract once a conversation is idle; `turn` extracts after every reply (how the numbers above were measured) |
+| `SUMMARY_TRIGGER_MESSAGES`, `MEMORY_MAX_MESSAGES` | `30`, `20` | summarize past the first, keep the second in full |
 | `LONG_TERM_MEMORY_CACHE`, `LONG_TERM_MEMORY_GATE` | `true`, `all` | cache mem0's extraction prompt; `rules` extracts only turns with a durable fact |
 | `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | local cross-encoder |
 | `SERVER_SIDE_FALLBACK` | `true` | re-run Sonnet policy declines on the API's fallback model |
@@ -295,7 +307,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 155 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 217 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -310,7 +322,9 @@ src/supportpilot/
   llm/          AnthropicLLM (retries, timeout, fallback), RuleBasedLLM (offline test double), usage metering
   kb/           policy chunking, Contextual Retrieval, embeddings, hybrid Retriever
   guard.py      prompt-injection scan of messages, tool results and memories
-  memory.py     short-term memory (Redis); longterm.py: long-term memory (mem0)
+  conversations.py  conversations in Postgres; memory.py: the model's window and its Redis copy
+  summarizer.py rolling summary; extraction.py: mem0 extraction of idle conversations
+  longterm.py   long-term memory (mem0); profile.py: daily notes, customer facts, profile
   observability.py  Langfuse tracing (no-op without keys)
   evals/        eval runner, metrics and judges (supportpilot-eval)
 kb/policies/    policy documents (source of truth); kb/contexts.json: cached chunk contexts
@@ -327,7 +341,19 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 |---|---|---|
 | POST | `/chat` | `{message, session_id?}` -> Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
 | POST | `/confirm` | `{thread_id, decision: approve \| reject}` resumes a paused turn; 410 after `CONFIRMATION_TTL_SECONDS` |
+| GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
+| GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
+| GET | `/sessions/search?q=` | full-text search over their own messages |
+| GET, DELETE | `/memory` | show, or delete, everything remembered about the customer; conversations are kept |
 | GET | `/health` | Postgres and Redis status |
+
+Notes, facts and profiles are built by a separate command, meant for a daily cron job. It catches up on
+missed days and is safe to repeat:
+
+```bash
+uv run supportpilot-memory                      # every finished UTC day not done yet
+uv run supportpilot-memory --date 2026-12-24    # one day
+```
 
 ## Evaluation and CI
 

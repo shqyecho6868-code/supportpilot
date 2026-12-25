@@ -494,6 +494,13 @@ per turn (-72% in all) but lost 2 of 22 facts in this run, so it stays opt-in un
 on real conversations. Differences of 0.1 to 0.4 s between the background variants are within
 run-to-run noise; p95 is the 8th-slowest of 158 turns.
 
+**Since 2026-12** extraction runs once per idle conversation instead of once per turn
+(`LONG_TERM_MEMORY_TRIGGER=session_idle`); the table above is the earlier per-turn design. The change is
+about completeness (the model reads the whole conversation, failures are retried), not cost: with little
+traffic each extraction may find the prompt cache cold and pay about $0.0015 instead of $0.0001 for
+mem0's 12k-token prompt. Its cost and recall have not been measured yet
+(`memory_bench.py --variant session_idle`).
+
 
 ## Baselines
 
