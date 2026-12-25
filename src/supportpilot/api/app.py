@@ -54,6 +54,7 @@ from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.limits import Busy, Lock, seconds_to_wait
 from supportpilot.llm import LLMClient, build_llm
+from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import metered
 from supportpilot.longterm import (
     BackgroundTasks,
@@ -180,6 +181,9 @@ def create_app(
                 ),
                 ExecutorConfig(lease_seconds=settings.action_lease_seconds),
             )
+            jev = None
+            if settings.agent_architecture == "team" and settings.typesafe_api_key:
+                jev = Jev(settings.typesafe_api_key, model=settings.jev_model, url=settings.jev_url)
             deps = GraphDeps(
                 llm=llm_client,
                 tools=gateway,
@@ -195,6 +199,8 @@ def create_app(
                 long_term=lt_memory,
                 profiles=profiles,
                 architecture=settings.agent_architecture,
+                jev=jev,
+                team_threshold=settings.team_threshold,
             )
             background = BackgroundTasks()
             app.state.ctx = AppContext(
@@ -229,6 +235,8 @@ def create_app(
             for worker in workers:
                 worker.cancel()
             await background.drain()
+            if jev:
+                await jev.close()
         finally:
             tracer.flush()
             await redis.aclose()

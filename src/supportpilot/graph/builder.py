@@ -13,6 +13,12 @@ tool (orders, update_address, create_ticket, search_policy) and handles every me
 
     START -> screen -> agent -> propose -> confirm -> agent -> save_memory -> END
 
+``architecture="team"`` puts a decision in front of it: Jev sends complex complaints to a team first
+(``team.py``), whose reports the same agent then works with as the lead.
+
+    START -> screen -> triage -+-> agent ...
+                               +-> plan -> investigate -> agent ... -> complete -> save_memory -> END
+
 Before routing, the router screens the customer's message with the injection guard and recalls
 long-term memories; both reach the agents as per-turn system context.
 
@@ -23,11 +29,12 @@ the graph is checkpointed to Postgres, a paused turn survives a process restart 
 ``executor.py`` explains what happens when something breaks in between.
 """
 
+import asyncio
 import datetime as dt
 import html
 import json
+import logging
 import re
-import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -57,8 +64,10 @@ from supportpilot.graph.prompts import (
     TOKEN_LIMIT_REPLY,
 )
 from supportpilot.graph.state import TurnState
+from supportpilot.graph.team import Specialist, make_plan, not_checked, render_reports
 from supportpilot.guard import USER_NOTICE, neutralize, scan
 from supportpilot.llm import LLMClient
+from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import current_meter
 from supportpilot.longterm import LongTermMemory, NullLongTermMemory
 from supportpilot.memory import ConversationMemory
@@ -72,6 +81,8 @@ from supportpilot.tools import (
     ToolGateway,
     ToolResult,
 )
+
+log = logging.getLogger(__name__)
 
 STEP_LIMIT_REPLY = "Sorry, I wasn't able to finish that. I can open a ticket for a human agent if you'd like."
 
@@ -117,7 +128,10 @@ class GraphDeps:
     long_term: LongTermMemory = NullLongTermMemory()
     profiles: CustomerProfiles | None = None  # facts and profile given to the agents
     # "routed": router + specialist agents (production). "single": one agent with every tool.
-    architecture: Literal["routed", "single"] = "routed"
+    architecture: Literal["routed", "single", "team"] = "routed"
+    jev: Jev | None = None  # decides what goes to the team; None: nothing does
+    team_threshold: float = 0.5
+    team_always: bool = False  # every message goes to the team (to compare the two)
 
 
 def _tool_result(tool_use_id: str, content: str, is_error: bool) -> dict[str, Any]:
@@ -150,6 +164,8 @@ def _turn_context(state: TurnState) -> str | None:
         parts.append(LONG_TERM_MEMORY_CONTEXT.format(notes="\n".join(f"- {n}" for n in notes)))
     if (summary := state.get("summary")) and not scan(summary).flagged:
         parts.append(CONVERSATION_SUMMARY_CONTEXT.format(summary=summary))
+    if reports := state.get("reports"):
+        parts.append(render_reports(state["problems"], reports))
     if (verdict := state.get("injection")) and verdict.get("flagged"):
         parts.append(USER_NOTICE.format(matches=", ".join(verdict["matches"])))
     return "\n\n".join(parts) or None
@@ -207,6 +223,9 @@ def _answered(state: TurnState, content: str, is_error: bool) -> dict[str, Any]:
     pending = state["pending_action"]
     order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
     results = [*pending["completed_results"], _tool_result(pending["tool_use_id"], content, is_error)]
+    if queued := state.get("queued"):  # the next change of the same step; the agent waits for all of them
+        following = {**queued[0], "completed_results": results}
+        return {"pending_action": following, "queued": queued[1:]}
     results.sort(key=lambda r: order.index(r["tool_use_id"]))
     return {
         "messages": [*state["messages"], {"role": "user", "content": results}],
@@ -250,6 +269,7 @@ async def answer_question(graph, executor: Executor, config: dict[str, Any], *, 
 
 def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     tracer = get_tracer()
+    specialist = Specialist(deps.llm, deps.tools)
 
     async def screen(state: TurnState) -> dict[str, Any]:
         """Injection guard on the customer's message, and long-term memory recall."""
@@ -289,6 +309,57 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         updates = await screen(state)
         writer({"type": "route", "intent": "agent"})
         return {**updates, "intent": "agent"}
+
+    async def triage(state: TurnState) -> dict[str, Any]:
+        """The team is slower and costs more, so only complex complaints go there."""
+        score = None
+        if not deps.team_always and deps.jev is not None:
+            score = await deps.jev.complexity(state["user_message"], state.get("history") or [])
+        team = deps.team_always or (score is not None and score >= deps.team_threshold)
+        get_stream_writer()({"type": "triage", "team": team, "score": score})
+        return {"intent": "team" if team else "agent"}
+
+    async def plan(state: TurnState) -> dict[str, Any]:
+        try:
+            problems = await make_plan(deps.llm, _conversation(state))
+        except Exception:  # noqa: BLE001 - the single agent can do without a plan
+            log.warning("no plan for a complex complaint; the single agent takes it", exc_info=True)
+            problems = []
+        if problems:
+            text = f"I'm looking into {len(problems)} things for you at the same time."
+            get_stream_writer()({"type": "progress", "text": text, "problems": problems})
+        return {"problems": problems}
+
+    async def investigate(state: TurnState) -> dict[str, Any]:
+        writer = get_stream_writer()
+        parts: dict[str, list[tuple[int, str]]] = {}
+        for number, item in enumerate(state["problems"], 1):
+            parts.setdefault(item["specialist"], []).append((number, item["problem"]))
+
+        async def one(name: str, problems: list[tuple[int, str]]) -> dict[str, Any]:
+            report = await specialist.investigate(name, state["user_id"], state["user_message"], problems)
+            done = "could not check everything" if report.failed else "is done"
+            writer({"type": "progress", "text": f"{name.capitalize()} {done}.", "failed": report.failed})
+            return report.as_dict()
+
+        return {"reports": await asyncio.gather(*(one(name, p) for name, p in parts.items()))}
+
+    async def complete(state: TurnState) -> dict[str, Any]:
+        """Nothing the customer raised may be left out silently: checked by code and by Jev, not by the
+        agent that wrote the reply."""
+        reply = state["reply"] or ""
+        missing = not_checked(state["problems"], state["reports"])
+        if deps.jev is not None:
+            for problem in await deps.jev.unanswered(reply, [p["problem"] for p in state["problems"]]):
+                if problem not in missing:
+                    missing.append(problem)
+        if missing:
+            note = "\n\nStill open, because I could not check it or have not covered it yet:\n" + "\n".join(
+                f"- {p}" for p in missing
+            )
+            _emit_text(note)
+            reply += note
+        return {"reply": reply}
 
     async def _call(
         state: TurnState, name: str, args: dict[str, Any], tool_call_id: str | None = None
@@ -339,27 +410,23 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if not turn.tool_uses:
             return {"messages": messages, "reply": turn.text, "steps": steps + 1, "pending_action": None}
 
-        # Run what needs no question now; hold back at most one change for the customer to confirm.
+        # Run what needs no question now, side by side; the changes wait for the customer, one at a time.
         retrieval = state.get("retrieval")
         results: list[dict[str, Any]] = []
-        pending: dict[str, Any] | None = None
-        for call in turn.tool_uses:
-            if call["name"] in CONFIRMATION_REQUIRED:
-                if pending is None:
-                    pending = {
-                        "tool_use_id": call["id"],
-                        "name": call["name"],
-                        "input": call["input"],
-                        # Fixed here, before anything happens to it: every retry is the same action.
-                        "action_id": f"act_{uuid.uuid4().hex}",
-                        "expires_at": time.time() + deps.confirmation_ttl_seconds,
-                    }
-                else:
-                    results.append(
-                        _tool_result(call["id"], "Only one change can be confirmed at a time.", True)
-                    )
-                continue
-            result = await _call(state, call["name"], call["input"], call["id"])
+        changes = [
+            {
+                "tool_use_id": call["id"],
+                "name": call["name"],
+                "input": call["input"],
+                # Fixed here, before anything happens to it: every retry is the same action.
+                "action_id": f"act_{uuid.uuid4().hex}",
+            }
+            for call in turn.tool_uses
+            if call["name"] in CONFIRMATION_REQUIRED
+        ]
+        others = [call for call in turn.tool_uses if call["name"] not in CONFIRMATION_REQUIRED]
+        answers = await asyncio.gather(*(_call(state, c["name"], c["input"], c["id"]) for c in others))
+        for call, result in zip(others, answers, strict=True):
             results.append(_tool_result(call["id"], result.content, result.is_error))
             if call["name"] == "search_policy" and not result.is_error:
                 retrieval = _add_search(retrieval, call["input"].get("query", ""), result.content)
@@ -372,11 +439,11 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                     }
                 )
 
-        if pending is not None:
-            pending["completed_results"] = results
+        if changes:
             return {
                 "messages": messages,
-                "pending_action": pending,
+                "pending_action": {**changes[0], "completed_results": results},
+                "queued": changes[1:],
                 "steps": steps + 1,
                 "reply": None,
                 "retrieval": retrieval,
@@ -402,7 +469,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             tool=pending["name"],
             args=pending["input"],
             tool_call_id=pending["tool_use_id"],
-            expires_at=dt.datetime.fromtimestamp(pending["expires_at"], dt.UTC),
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=deps.confirmation_ttl_seconds),
         )
         if action["status"] == "pending_confirmation":
             return {"pending_action": {**pending, "question": deps.executor.question(action)}}
@@ -609,32 +676,52 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if state.get("pending_action"):
             return "propose"
         if state.get("reply") is not None:
-            return "save_memory"
+            return "complete" if state.get("reports") else "save_memory"
         return agent_node
+
+    def after_question(state: TurnState) -> str:
+        """A change that was not asked about yet, the question itself, or back to the agent."""
+        pending = state.get("pending_action")
+        if not pending:
+            return agent_node
+        # (Paused by a version from before the executor: confirm answers those.)
+        return "confirm" if "question" in pending or "action_id" not in pending else "propose"
 
     graph = StateGraph(TurnState)
     graph.add_node("propose", propose)
     graph.add_node("confirm", confirm)
-    graph.add_conditional_edges(
-        "propose", lambda s: "confirm" if s.get("pending_action") else agent_node, ["confirm", agent_node]
-    )
+    graph.add_conditional_edges("propose", after_question, ["propose", "confirm", agent_node])
+    graph.add_conditional_edges("confirm", after_question, ["propose", "confirm", agent_node])
     graph.add_node("token_limit", token_limit)
     graph.add_node("save_memory", save_memory)
     graph.add_edge("token_limit", "save_memory")
     graph.add_edge("save_memory", END)
     agent_targets = ["propose", agent_node, "save_memory", "token_limit"]
 
-    if deps.architecture == "single":
+    if deps.architecture in ("single", "team"):
         graph.add_node("screen", screen_only)
         graph.add_node("agent", tool_agent(SINGLE_AGENT_PROMPT, SINGLE_AGENT_TOOLS, "single_agent"))
         graph.add_edge(START, "screen")
+        first = "agent"
+        if deps.architecture == "team":
+            first = "triage"
+            graph.add_node("triage", triage)
+            graph.add_node("plan", plan)
+            graph.add_node("investigate", investigate)
+            graph.add_node("complete", complete)
+            graph.add_conditional_edges("triage", lambda s: s["intent"], {"agent": "agent", "team": "plan"})
+            graph.add_conditional_edges(
+                "plan", lambda s: "investigate" if s.get("problems") else "agent", ["investigate", "agent"]
+            )
+            graph.add_edge("investigate", "agent")
+            graph.add_edge("complete", "save_memory")
+            agent_targets.append("complete")
         graph.add_conditional_edges(
             "screen",
-            lambda s: "token_limit" if s["intent"] == "token_limit" else "agent",
-            ["agent", "token_limit"],
+            lambda s: "token_limit" if s["intent"] == "token_limit" else first,
+            [first, "token_limit"],
         )
         graph.add_conditional_edges("agent", after_agent, agent_targets)
-        graph.add_edge("confirm", "agent")
         return graph.compile(checkpointer=checkpointer)
 
     graph.add_node("router", router)
@@ -646,7 +733,6 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     graph.add_edge(START, "router")
     graph.add_conditional_edges("router", route_intent)
     graph.add_conditional_edges("order_agent", after_agent, agent_targets)
-    graph.add_edge("confirm", "order_agent")
     graph.add_edge("knowledge_agent", "save_memory")
     graph.add_edge("chitchat", "save_memory")
     graph.add_edge("handoff", "save_memory")

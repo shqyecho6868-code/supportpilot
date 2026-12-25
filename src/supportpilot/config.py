@@ -28,10 +28,17 @@ class Settings(BaseSettings):
 
     # Upper bound on model <-> tool round trips within a single user turn.
     max_agent_steps: int = 8
-    # "single": one agent holds every tool (default since P5). "routed": a router sends each turn to
+    # "single": one agent holds every tool. "routed": a router sends each turn to
     # a specialist agent. Compared in docs/eval-report.md: the single agent completed more tasks,
     # mixed-intent and multi-turn ones above all, at a lower median latency and the same cost.
-    agent_architecture: Literal["routed", "single"] = "single"
+    # "team" (default): the single agent, plus a lead and three specialists for messages with many problems
+    # (graph/team.py, docs/team.md). Without a Jev key it is the same as "single".
+    agent_architecture: Literal["routed", "single", "team"] = "team"
+    # Jev decides which messages are complex. Without a key, or if it does not answer: the single agent.
+    typesafe_api_key: str | None = None
+    jev_model: str = "jev-1.16.0"
+    jev_url: str = "https://api.typesafe.ai/v1/systemone"
+    team_threshold: float = 0.5
 
     # Small, fast model for query rewriting, agentic-RAG decisions, long-term memory extraction
     # and contextual-retrieval chunk context.

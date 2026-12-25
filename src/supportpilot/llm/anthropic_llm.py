@@ -289,8 +289,10 @@ class AnthropicLLM:
         schema: dict[str, Any],
         *,
         max_tokens: int = 1024,
+        main: bool = False,
     ) -> dict[str, Any] | None:
-        """A small JSON decision from the fast model. None if the model refused or broke the schema."""
+        """A small JSON decision, by the fast model unless ``main``. None if the model refused or broke
+        the schema."""
 
         async def run(model: str):
             return await self._create(
@@ -303,7 +305,7 @@ class AnthropicLLM:
                 output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
             )
 
-        response = await self._call(name, self._fast_model, run)
+        response = await self._call(name, self._model if main else self._fast_model, run)
         if response.stop_reason == "refusal":
             return None
         text = "".join(b.text for b in response.content if b.type == "text")
@@ -344,6 +346,7 @@ class AnthropicLLM:
         *,
         system_suffix: str | None = None,
         name: str = "respond",
+        fast: bool = False,
     ) -> LLMTurn:
         # Cache the stable prefix (tools + system); per-turn context goes in a second, uncached block.
         system_blocks: list[dict[str, Any]] = [
@@ -387,7 +390,8 @@ class AnthropicLLM:
                 gen.update(output=[_to_param(b) for b in final.content if b.type != "thinking"], **fields)
                 return final
 
-        final = await self._call(name, self._model, run, can_fall_back=lambda: not emitted)
+        model = self._fast_model if fast else self._model
+        final = await self._call(name, model, run, can_fall_back=lambda: not emitted)
         if final.stop_reason == "refusal":
             on_text(REFUSAL_REPLY)
             return LLMTurn(content=[{"type": "text", "text": REFUSAL_REPLY}], stop_reason="refusal")

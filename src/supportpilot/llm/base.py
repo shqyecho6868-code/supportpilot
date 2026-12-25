@@ -36,8 +36,10 @@ class LLMClient(Protocol):
         *,
         system_suffix: str | None = None,
         name: str = "respond",
+        fast: bool = False,
     ) -> LLMTurn:
-        """One assistant turn. ``system_suffix`` is per-turn context appended after the cached prompt."""
+        """One assistant turn. ``system_suffix`` is per-turn context appended after the cached prompt;
+        ``fast`` uses the small model (specialists that only look things up)."""
         ...
 
     async def structured(
@@ -48,8 +50,10 @@ class LLMClient(Protocol):
         schema: dict[str, Any],
         *,
         max_tokens: int = 1024,
+        main: bool = False,
     ) -> dict[str, Any] | None:
-        """A small JSON decision (fast model). None if the model refused or broke the schema."""
+        """A small JSON decision, by the fast model unless ``main``. None if the model refused or broke
+        the schema."""
         ...
 
     async def rewrite_query(self, system: str, messages: list[dict[str, Any]]) -> str:

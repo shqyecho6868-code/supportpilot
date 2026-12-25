@@ -107,7 +107,7 @@ flowchart LR
     client["Customer client"] -->|"POST /chat (SSE)"| api["FastAPI"]
     api --> screen["Injection guard + long-term memory recall"]
     subgraph graph["LangGraph, checkpointed in Postgres"]
-        screen --> agent["Support agent (Claude): 8 tools for orders, tracking, refunds, policies, tickets"]
+        screen --> agent["Support agent (Claude): 10 tools for orders, tracking, refunds, policies, tickets"]
         agent -->|"a change"| propose["Policy: allow, ask, refuse or hand to a human"]
         propose --> confirm[["Human confirmation: interrupt, then POST /confirm"]]
         confirm --> agent
@@ -149,6 +149,10 @@ flowchart LR
   without an answer is "unknown", not "failed", and is looked up with the same idempotency key until it is
   settled or a human takes over. Pure functions decide what is allowed (lost package, $100 per refund,
   $200 per customer in 30 days); the model never supplies an amount or a date.
+- **A team of agents for long complaints** ([docs/team.md](docs/team.md)). Messages with about eight or more
+  separate problems go to a lead and three specialists who look things up in parallel and only propose
+  changes. Everything else stays with the single agent. Jev, a small judging model, decides. Measured: no
+  gain up to six problems (and twice the time), 38 against 35 of 42 problems settled at ten or eleven.
 - **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
@@ -324,7 +328,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 409 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 421 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -338,6 +342,7 @@ src/supportpilot/
   tools.py      ToolGateway and tool registry: the only place tools run; injects identity
   executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
   remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
+  graph/team.py agent team for long complaints; llm/jev.py: Jev, which decides who gets a message
   limits.py     messages per customer, one turn at a time per conversation
   llm/          AnthropicLLM (retries, timeout, fallback), RuleBasedLLM (offline test double), usage metering
   kb/           policy chunking, Contextual Retrieval, embeddings, hybrid Retriever

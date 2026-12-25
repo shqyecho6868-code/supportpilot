@@ -78,6 +78,7 @@ def settings() -> Settings:
 @pytest.fixture
 async def clean_state() -> AsyncIterator[None]:
     await reset_database(TEST_DATABASE_URL)
+    await query("DELETE FROM tickets")  # the seed has an old one; most tests count tickets
     redis = Redis.from_url(TEST_REDIS_URL)
     await redis.flushdb()
     await redis.aclose()

@@ -91,6 +91,7 @@ class RuleBasedLLM:
         schema: dict[str, Any],
         *,
         max_tokens: int = 1024,
+        main: bool = False,
     ) -> dict[str, Any] | None:
         """Fixed rules per decision. Agentic RAG: always retrieve with the latest message; passages are enough
         unless none were found, then retry once with "policy" appended."""
@@ -129,6 +130,7 @@ class RuleBasedLLM:
         *,
         system_suffix: str | None = None,
         name: str = "respond",
+        fast: bool = False,
     ) -> LLMTurn:
         turn = await self._respond(messages, tools, on_text)
         _record(messages, system + (system_suffix or ""), turn.text)

@@ -107,6 +107,13 @@ def build_payments_server(commerce: Commerce) -> MCPServer:
         payment = await _read(commerce, "get_payment", lambda: commerce.ledger.payment(order_ref))
         return {"payment": payment}
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def list_charges(
+        order_refs: Annotated[list[str], Field(description="The merchant's order numbers.")],
+    ) -> dict[str, Any]:
+        """Every charge and authorization for these orders."""
+        return {"charges": await _read(commerce, "list_charges", lambda: commerce.ledger.charges(order_refs))}
+
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True))
     async def create_refund(
         payment_id: Annotated[str, Field(description="The payment to refund.")],

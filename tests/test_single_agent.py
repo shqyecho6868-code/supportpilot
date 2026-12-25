@@ -5,6 +5,7 @@ routed graph.
 """
 
 from supportpilot.llm.rule_based import RuleBasedLLM
+from supportpilot.tools import TOOLS
 from tests.conftest import ALICE, BOB, chat, confirm, fetch_order
 from tests.test_flows import CHANGE_1001, NEW_1001
 
@@ -29,16 +30,7 @@ async def test_one_agent_holds_every_tool_and_no_router_runs(make_client):
     assert "shipped" in turn["reply"]
     name, tools = llm.calls[0]
     assert name == "single_agent"
-    assert set(tools) == {
-        "get_order",
-        "list_my_orders",
-        "track_shipment",
-        "get_refund_status",
-        "refund_order",
-        "update_address",
-        "create_ticket",
-        "search_policy",
-    }
+    assert set(tools) == set(TOOLS)
 
 
 async def test_address_change_still_waits_for_confirmation(make_client):
@@ -75,4 +67,4 @@ async def test_request_for_a_human_opens_a_ticket(make_client):
 def test_single_agent_is_the_default():
     from supportpilot.config import Settings
 
-    assert Settings(_env_file=None).agent_architecture == "single"
+    assert Settings(_env_file=None).agent_architecture == "team"

@@ -21,3 +21,6 @@ class TurnState(TypedDict, total=False):
     injection: dict[str, Any] | None  # injection-guard verdict on the customer's message
     long_term: list[str]  # recalled long-term memories about this customer
     profile: str | None  # the customer's facts and profile
+    queued: list[dict[str, Any]]  # further changes of the same step, asked about one after the other
+    problems: list[dict[str, str]]  # team: what the customer raised, and which specialist looks into it
+    reports: list[dict[str, Any]]  # team: what the specialists found

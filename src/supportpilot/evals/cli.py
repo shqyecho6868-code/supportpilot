@@ -825,7 +825,8 @@ def main() -> None:
     if _agentic(args, settings):
         args.trace_tags.append("agentic_rag")
     if hasattr(args, "architecture") and args.architecture is None:
-        args.architecture = settings.agent_architecture
+        # The golden set has no message for the team; scripts/team_bench.py compares the two.
+        args.architecture = "single" if settings.agent_architecture == "team" else settings.agent_architecture
     if getattr(args, "architecture", "single") != "single":
         args.trace_tags.append(f"architecture:{args.architecture}")
     args.subset = getattr(args, "subset", None)

@@ -39,6 +39,8 @@ def stream_chat(client: httpx.Client, user: str, session: str, message: str) -> 
                     print(f"[route: {data['intent']}] ", end="", flush=True)
                 elif event == "sources":
                     print(f"[search: {data['query']!r}] ", end="", flush=True)
+                elif event == "progress":
+                    print(f"\n[{data['text']}]", end="", flush=True)
                 elif event == "guard":
                     print(f"[guard: {', '.join(data['matches'])}] ", end="", flush=True)
                 elif event == "usage":

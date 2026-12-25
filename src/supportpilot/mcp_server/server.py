@@ -230,6 +230,38 @@ def build_mcp_server(
             )
         return status
 
+    @server.tool(annotations=READ)
+    async def list_my_charges(ctx: Context) -> dict[str, Any]:
+        """Every charge and authorization for the customer's orders, from the payment provider. Use it when
+        a customer asks about a charge or thinks that they were charged twice or too much."""
+        async with pool.connection() as conn:
+            cur = await conn.execute("SELECT id FROM orders WHERE customer_id = %s", (_current_user(ctx),))
+            orders = [r["id"] for r in await cur.fetchall()]
+        try:
+            if remote is None:
+                raise ToolInputError("Charges are not available right now.")
+            found = await remote.payments.read("list_charges", {"order_refs": orders})
+        except RemoteError as exc:
+            raise ToolInputError("The payment provider is not available right now. Try again later.") from exc
+        for charge in found["charges"]:
+            charge["amount"] = money(charge.pop("amount_cents"))
+            if "refunded_cents" in charge:
+                charge["refunded"] = money(charge.pop("refunded_cents"))
+        return found
+
+    @server.tool(annotations=READ)
+    async def list_my_tickets(ctx: Context) -> dict[str, Any]:
+        """The customer's support tickets, newest first: number, order, subject, status and age. Use it when
+        a customer says that they asked before or that nobody answered."""
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id AS ticket_id, order_id, subject, status, created_at::date::text AS opened_on, "
+                "extract(day FROM now() - created_at)::int AS days_ago FROM tickets "
+                "WHERE customer_id = %s ORDER BY created_at DESC LIMIT 20",
+                (_current_user(ctx),),
+            )
+            return {"tickets": await cur.fetchall()}
+
     @server.tool(annotations=CHANGE)
     async def refund_order(
         order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],

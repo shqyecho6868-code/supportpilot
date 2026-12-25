@@ -178,7 +178,7 @@ class Scripted(RuleBasedLLM):
 
 
 GRACE = "cust_007"
-TWO = (["ORD-7001", "ORD-7002"], ["ORD-7002"], "Both are done.")  # one question at a time
+TWO = (["ORD-7001", "ORD-7002"], "Both are done.")  # asked about one after the other
 
 
 async def test_repeated_click_does_not_answer_the_next_question(make_client, commerce):
@@ -220,16 +220,18 @@ async def _killed_while_sending(client, app, user, thread_id, monkeypatch):
     await executor.reconcile_once()
 
 
-@pytest.mark.parametrize("earlier", ["refused as a second change", "carrier was down"])
+@pytest.mark.parametrize("earlier", ["refused by the customer", "carrier was down"])
 async def test_crash_when_the_same_call_already_failed_in_the_turn(
     make_client, commerce, monkeypatch, earlier
 ):
     """Regression: the record kept the first, failed call and never mentioned the refund that was made."""
     if earlier.startswith("refused"):
-        client, app = await make_client(llm=Scripted(*TWO), agent_architecture="single")
+        # The first question is answered with no; the customer changes their mind in the same turn.
+        llm = Scripted(["ORD-7002"], ["ORD-7002"], "Done.")
+        client, app = await make_client(llm=llm, agent_architecture="single")
         user, order = GRACE, "ORD-7002"
         question = (await chat(client, user, "refund both", session_id="s"))["confirmation"]
-        await confirm(client, user, question["thread_id"], "approve")
+        await confirm(client, user, question["thread_id"], "reject")
     else:
         llm = Scripted(["ORD-6001"], ["ORD-6001"], "Done.")
         client, app = await make_client(llm=llm, agent_architecture="single")

@@ -32,6 +32,7 @@ from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.kb.contextualize import Contextualizer
 from supportpilot.kb.ingest import ingest
 from supportpilot.llm import LLMClient
+from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import metered
 from supportpilot.mcp_server import build_mcp_server
 from supportpilot.memory import ConversationMemory
@@ -100,7 +101,10 @@ class AgentRunner:
     query_rewrite: bool = True
     agentic_rag: bool = False
     injection_guard: bool = True
-    architecture: str = "routed"  # "routed" (router + specialist agents) or "single" (one agent)
+    architecture: str = "routed"  # "routed", "single" or "team" (graph.builder.GraphDeps)
+    jev: Jev | None = None  # decides what goes to the team; without it and team_always nothing does
+    team_always: bool = False
+    max_agent_steps: int = 8
     trace_tags: tuple[str, ...] = ()
     run_id: str = ""
 
@@ -177,6 +181,9 @@ class AgentRunner:
                 agentic_rag=self.agentic_rag,
                 injection_guard=self.injection_guard,
                 architecture=self.architecture,
+                jev=self.jev,
+                team_always=self.team_always,
+                max_agent_steps=self.max_agent_steps,
             ),
             InMemorySaver(),
         )
@@ -215,7 +222,7 @@ class AgentRunner:
             seconds = time.monotonic() - started
             confirmation = None
             # Auto-approve confirmations (at most a few, in case the agent chains changes).
-            for _ in range(3):
+            for _ in range(8):
                 if not state.interrupts:
                     break
                 confirmation = state.interrupts[0].value

@@ -22,6 +22,26 @@ PAYMENTS = [
     ("ORD-7002", 9499, "PayPal"),
     ("ORD-7003", 4999, "PayPal"),
     ("ORD-7004", 1599, "PayPal"),
+    ("ORD-8001", 4500, "Visa ending 8008"),
+    ("ORD-8002", 7999, "Visa ending 8008"),
+    ("ORD-8003", 9499, "Visa ending 8008"),
+    ("ORD-8004", 3499, "Visa ending 8008"),
+    ("ORD-8005", 2599, "Visa ending 8008"),
+    ("ORD-9001", 4500, "Amex ending 9001"),
+    ("ORD-9002", 3999, "Amex ending 9001"),
+    ("ORD-9003", 2599, "Amex ending 9001"),
+    ("ORD-9004", 3198, "Amex ending 9001"),
+    ("ORD-9005", 24999, "Amex ending 9001"),
+    ("ORD-9007", 32999, "Amex ending 9001"),
+    ("ORD-9008", 1299, "Amex ending 9001"),
+    ("ORD-9009", 3499, "Amex ending 9001"),
+    ("ORD-9011", 2499, "Amex ending 9001"),
+]
+# Charges that do not belong to the one payment of an order: (order, cents, status, what it is).
+EXTRA_CHARGES = [
+    ("ORD-8004", 3499, "captured", "second capture of the same order"),
+    ("ORD-9008", 1299, "captured", "second capture of the same order"),
+    ("ORD-7003", 4999, "authorized", "authorization, released by the bank; no money was taken"),
 ]
 # tracking number -> (expected delivery in days from now, [(days ago, event, place)]). Relative, so the
 # data does not age: a parcel that moves today still moves today next month.
@@ -41,6 +61,20 @@ SHIPMENTS: dict[str, tuple[float, list[tuple[float, str, str]]]] = {
     "794600000701": (-4, [(11, "picked_up", "Newark, NJ"), (9, "in_transit", "Memphis, TN")]),
     "794600000702": (-3, [(11, "picked_up", "Newark, NJ"), (9, "in_transit", "Memphis, TN")]),
     "794600000703": (-3, [(10, "picked_up", "Newark, NJ"), (8, "in_transit", "Memphis, TN")]),
+    "1Z999AA10800000001": (-6, [(13, "picked_up", "Reno, NV"), (11, "in_transit", "Denver, CO")]),
+    "1Z999AA10800000002": (-5, [(12, "picked_up", "Reno, NV"), (9, "in_transit", "Denver, CO")]),
+    "1Z999AA10800000003": (-5, [(12, "picked_up", "Reno, NV"), (9, "in_transit", "Omaha, NE")]),
+    "1Z999AA10800000004": (-1, [(5, "picked_up", "Reno, NV"), (1, "delivered", "Seattle, WA")]),
+    "1Z999AA10800000005": (1, [(3, "picked_up", "Reno, NV"), (0.3, "in_transit", "Boise, ID")]),
+    "794600000900": (-6, [(13, "picked_up", "Reno, NV"), (11, "in_transit", "Denver, CO")]),
+    "794600000901": (-5, [(12, "picked_up", "Reno, NV"), (9, "in_transit", "Omaha, NE")]),
+    "794600000902": (1, [(3, "picked_up", "Reno, NV"), (0.4, "in_transit", "Pittsburgh, PA")]),
+    "794600000903": (-4, [(8, "picked_up", "Reno, NV"), (4, "delivered", "Philadelphia, PA")]),
+    "794600000904": (-6, [(14, "picked_up", "Gary, IN"), (10, "in_transit", "Columbus, OH")]),
+    "794600000906": (-1, [(5, "picked_up", "Reno, NV"), (1, "delivered", "Philadelphia, PA")]),
+    "794600000907": (-14, [(19, "picked_up", "Reno, NV"), (14, "delivered", "Philadelphia, PA")]),
+    "794600000908": (-46, [(53, "picked_up", "Newark, NJ"), (51, "in_transit", "Trenton, NJ")]),
+    "794600000910": (-4, [(11, "picked_up", "Reno, NV"), (8, "in_transit", "Chicago, IL")]),
     "794600000704": (-45, [(52, "picked_up", "Newark, NJ"), (50, "in_transit", "Memphis, TN")]),
 }
 
@@ -83,6 +117,19 @@ class Ledger:
                 (order_ref,),
             ).fetchone()
         return dict(row) if row else None
+
+    def charges(self, order_refs: list[str]) -> list[dict[str, Any]]:
+        """Everything that shows up on the customer's statement for these orders."""
+        main = [p for ref in order_refs if (p := self.payment(ref))]
+        return [
+            {"order_id": p["order_ref"], "amount_cents": p["amount_cents"], "status": "captured",
+             "method": p["method"], "refunded_cents": p["refunded_cents"]}
+            for p in main
+        ] + [
+            {"order_id": order, "amount_cents": cents, "status": status, "note": note}
+            for order, cents, status, note in EXTRA_CHARGES
+            if order in order_refs
+        ]  # fmt: skip
 
     def refund(self, idempotency_key: str) -> dict[str, Any] | None:
         with self._lock:
