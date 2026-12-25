@@ -154,6 +154,8 @@ class Settings(BaseSettings):
     retrieval_rrf_k: int = 60
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    # Load both models in the background at start-up (on in docker-compose.yml), not at the first question.
+    preload_models: bool = False
 
 
 @lru_cache

@@ -51,8 +51,10 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Latency per turn p50 / p95 (evaluation run without long-term memory; 133 turns, in-process, reranker on a laptop CPU) | **2.38 s / 6.19 s** |
 | Cost per turn, with long-term memory (158 turns through the API) | **$0.00072**, down from $0.00183 ([mem0](#cost-and-latency)) |
 
-Since then the agent has learned to refund lost packages, and 12 refund cases were added. One run of all 129
-on 2026-12-25: **121 / 129**, with the 117 above at 110 as before. After every case the payment provider's
+Later the agent learned to refund lost packages, and 12 refund cases were added. One run of all 129 on
+2026-12-25, with the version that had 8 tools: **121 / 129**, with the 117 above at 110 as before. The agent has
+11 tools now and its prompt has grown; since then only the 26-case CI subset was run (24 of 26, like its
+baseline). After every case the payment provider's
 books are checked: **no refund that was not expected, and none twice**
 ([details](docs/eval-report.md#refunds-and-the-action-executor-129-cases-2026-12-25)).
 
@@ -318,8 +320,9 @@ uv run python scripts/chat.py --user cust_001   # or: curl http://localhost:8000
 
 One command starts ParadeDB (Postgres + pg_search + pgvector), Redis, the mock payment provider and carrier,
 and the API on `:8000`. The
-first start downloads the local embedding and reranker models (about 2.5 GB, cached in a volume)
-and indexes the policy documents, so it takes a few minutes.
+first start downloads a small embedding model and indexes the policy documents. The reranker (about 2.1 GB,
+cached in a volume) follows in the background: policy questions may be slow or fail until the log says
+`retrieval models are loaded`; everything else works at once.
 
 **`.env`** (all keys are documented in [.env.example](.env.example)):
 
@@ -365,7 +368,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 486 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 487 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 

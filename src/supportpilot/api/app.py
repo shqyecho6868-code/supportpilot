@@ -75,6 +75,7 @@ from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, answer_question, build_graph
 from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
+from supportpilot.kb.models import preload
 from supportpilot.limits import RENEW_SECONDS, Busy, Lock, seconds_to_wait
 from supportpilot.llm import LLMClient, build_llm
 from supportpilot.llm.jev import Jev
@@ -284,6 +285,10 @@ def create_app(
                 build_speech(settings),
                 extractor,
             )
+            if settings.preload_models:
+                preload(
+                    settings.embedding_model, settings.reranker_model if settings.retrieval_rerank else None
+                )
             workers = {
                 asyncio.create_task(executor.run_forever()),
                 asyncio.create_task(case_worker.run_forever()),

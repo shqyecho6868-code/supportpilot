@@ -36,7 +36,7 @@ services:
   # Mock payment provider and carrier: a process with its own books, reached over MCP (Streamable HTTP).
   commerce:
     build: .
-    image: supportpilot-api
+    image: supportpilot-commerce  # a name of its own: two builds of one image name get in each other's way
     container_name: supportpilot-commerce
     command: ["uv", "run", "--no-sync", "supportpilot-commerce"]
     environment:
@@ -77,6 +77,7 @@ services:
       COMMERCE_URL: http://commerce:8100
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-secret}
       MEM0_HISTORY_DB: /data/mem0_history.db
+      PRELOAD_MODELS: "true"
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-docker}
     ports:
       - "8000:8000"
