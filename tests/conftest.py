@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import psycopg
+import psycopg.rows
 import pytest
 from psycopg import sql
 from redis.asyncio import Redis
@@ -22,7 +23,8 @@ from supportpilot.mcp_server import build_mcp_server
 from supportpilot.tools import ToolGateway
 
 PG_SERVER = os.getenv("TEST_PG_SERVER", "postgresql://supportpilot:supportpilot@localhost:5432")
-TEST_DB = "supportpilot_test"
+# Override both to run parts of the suite at the same time without sharing state.
+TEST_DB = os.getenv("TEST_DB_NAME", "supportpilot_test")
 TEST_DATABASE_URL = f"{PG_SERVER}/{TEST_DB}"
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
 
@@ -183,3 +185,20 @@ async def fetch_order(order_id: str) -> dict[str, Any]:
         )
         (events,) = await cur.fetchone()
     return {"address": address, "status": status, "address_events": events}
+
+
+async def query(sql_text: str, *params: Any) -> list[dict[str, Any]]:
+    """Run SQL against the test database (setup and assertions)."""
+    async with await psycopg.AsyncConnection.connect(
+        TEST_DATABASE_URL, autocommit=True, row_factory=psycopg.rows.dict_row
+    ) as conn:
+        cur = await conn.execute(sql_text, params)
+        return await cur.fetchall() if cur.description else []
+
+
+async def stored_messages(session_id: str) -> list[dict[str, Any]]:
+    return await query(
+        "SELECT role, content, actions, status FROM messages WHERE session_id = %s "
+        "ORDER BY turn_seq, role DESC",
+        session_id,
+    )

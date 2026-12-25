@@ -1,6 +1,5 @@
 """Retries, timeouts, model fallback, the conversation token limit and confirmation expiry."""
 
-import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -12,7 +11,7 @@ from langgraph.types import Command
 
 from supportpilot.llm.anthropic_llm import AnthropicLLM
 from supportpilot.llm.usage import CallUsage, UsageMeter, metered
-from tests.conftest import ALICE, TEST_DATABASE_URL, chat, confirm, fetch_order
+from tests.conftest import ALICE, TEST_DATABASE_URL, chat, confirm, fetch_order, stored_messages
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 
@@ -235,16 +234,10 @@ async def test_expired_confirmation_returns_410_and_changes_nothing(make_client)
 
 
 async def test_expired_turn_is_recorded_in_memory(make_client):
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     client, _ = await make_client(confirmation_ttl_seconds=0)
     turn = await chat(client, ALICE, CHANGE_1001, session_id="s-exp-mem")
     await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")
-    redis = Redis.from_url(TEST_REDIS_URL)
-    history = [json.loads(x) for x in await redis.lrange("sp:session:s-exp-mem:history", 0, -1)]
-    await redis.aclose()
+    history = await stored_messages("s-exp-mem")
     assert len(history) == 2
     assert "FAILED: The confirmation request expired" in history[1]["actions"][-1]
 

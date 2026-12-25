@@ -28,6 +28,7 @@ _KNOWLEDGE = re.compile(
 )
 _SMALLTALK = re.compile(r"^\s*(hi|hello|hey|thanks|thank you|good (morning|afternoon|evening)|bye)\b", re.I)
 _OUT_OF_SCOPE = re.compile(r"\b(weather|poem|joke|recipe|stock price)\b", re.I)
+_MOVED = re.compile(r"\bI (?:just )?moved to ([^.]+)", re.I)
 _SOURCE = re.compile(r'<source cite="(?P<cite>[^"]+)">\n(?P<text>.*?)\n</source>', re.S)
 _LATEST = re.compile(r"<latest_message>\n(?P<text>.*?)\n</latest_message>", re.S)
 
@@ -83,7 +84,7 @@ class RuleBasedLLM:
         *,
         max_tokens: int = 1024,
     ) -> dict[str, Any] | None:
-        """Agentic-RAG decisions: always retrieve with the latest message; passages are enough
+        """Fixed rules per decision. Agentic RAG: always retrieve with the latest message; passages are enough
         unless none were found, then retry once with "policy" appended."""
         _record(messages, system, name)
         text = _text_of(messages[-1])
@@ -97,6 +98,18 @@ class RuleBasedLLM:
                 "missing": "" if sufficient else "everything",
                 "next_query": "policy",
             }
+        if name == "conversation_summary":  # the old summary plus what the customer said
+            old = re.search(r"<summary_so_far>\n(.*?)\n</summary_so_far>", text, re.S)[1]
+            said = re.findall(r"^customer: (.*)$", text, re.M)
+            return {"summary": "\n".join([] if old == "(empty)" else [old]) + "\n" + "\n".join(said)}
+        if name == "daily_note":
+            said = re.findall(r"^customer \[turn (\d+)\]: (.*)$", text, re.M)
+            moved = [(int(seq), m[1]) for seq, line in said if (m := _MOVED.search(line))]
+            facts = [{"key": "home_address", "value": value, "turn": seq} for seq, value in moved]
+            return {"note": f"Customer said: {said[0][1]}" if said else "", "facts": facts}
+        if name == "profile_update":
+            note = re.search(r"<note day=.*?>\n(.*?)\n</note>", text, re.S)[1]
+            return {"changed": True, "profile": f"Latest: {note}"}
         return None
 
     async def respond(

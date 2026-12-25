@@ -39,6 +39,8 @@ from supportpilot.graph.prompts import (
     ACTION_LOG_PREFIX,
     CHITCHAT_PROMPT,
     CONFIRMATION_EXPIRED_RESULT,
+    CONVERSATION_SUMMARY_CONTEXT,
+    CUSTOMER_PROFILE_CONTEXT,
     KNOWLEDGE_AGENT_PROMPT,
     KNOWLEDGE_FROM_CONVERSATION_PROMPT,
     LONG_TERM_MEMORY_CONTEXT,
@@ -58,6 +60,7 @@ from supportpilot.llm.usage import current_meter
 from supportpilot.longterm import LongTermMemory, NullLongTermMemory
 from supportpilot.memory import ConversationMemory
 from supportpilot.observability import get_tracer
+from supportpilot.profile import CustomerProfiles
 from supportpilot.tools import CONFIRMATION_REQUIRED, ORDER_AGENT_TOOLS, SINGLE_AGENT_TOOLS, ToolGateway
 
 STEP_LIMIT_REPLY = "Sorry, I wasn't able to finish that. I can open a ticket for a human agent if you'd like."
@@ -105,6 +108,7 @@ class GraphDeps:
     confirmation_ttl_seconds: int = 900
     injection_guard: bool = True
     long_term: LongTermMemory = NullLongTermMemory()
+    profiles: CustomerProfiles | None = None  # facts and profile given to the agents
     # "routed": router + specialist agents (production). "single": one agent with every tool.
     architecture: Literal["routed", "single"] = "routed"
 
@@ -131,13 +135,25 @@ def _conversation(state: TurnState) -> list[dict[str, Any]]:
 
 
 def _turn_context(state: TurnState) -> str | None:
-    """Per-turn system context: long-term memories and the injection-guard notice."""
+    """Per-turn system context: customer record, memories, conversation summary, guard notice."""
     parts = []
+    if record := state.get("profile"):
+        parts.append(CUSTOMER_PROFILE_CONTEXT.format(record=record))
     if notes := state.get("long_term"):
         parts.append(LONG_TERM_MEMORY_CONTEXT.format(notes="\n".join(f"- {n}" for n in notes)))
+    if (summary := state.get("summary")) and not scan(summary).flagged:
+        parts.append(CONVERSATION_SUMMARY_CONTEXT.format(summary=summary))
     if (verdict := state.get("injection")) and verdict.get("flagged"):
         parts.append(USER_NOTICE.format(matches=", ".join(verdict["matches"])))
     return "\n\n".join(parts) or None
+
+
+def _transcript(state: TurnState) -> str:
+    """The conversation as text, for the ticket a human agent reads."""
+    lines = [f"{m['role']}: {m['content']}" for m in _conversation(state)]
+    if summary := state.get("summary"):
+        lines.insert(0, f"Summary of the earlier part: {summary}")
+    return "\n".join(lines)
 
 
 def _over_budget(state: TurnState, limit: int) -> bool:
@@ -258,6 +274,8 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             if verdict.flagged:
                 writer({"type": "guard", "source": "user_input", "matches": list(verdict.matches)})
         updates["long_term"] = await deps.long_term.recall(state["user_id"], state["user_message"])
+        if deps.profiles is not None:
+            updates["profile"] = await deps.profiles.context(state["user_id"])
         return updates
 
     async def router(state: TurnState) -> dict[str, Any]:
@@ -549,7 +567,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
 
     async def token_limit(state: TurnState) -> dict[str, Any]:
         """The conversation reached its token budget: hand it to a human and end politely."""
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in _conversation(state))
+        transcript = _transcript(state)
         result = await deps.tools.call(
             "create_ticket",
             {
@@ -567,7 +585,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         return {"reply": reply, "over_budget": True}
 
     async def handoff(state: TurnState) -> dict[str, Any]:
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in _conversation(state))
+        transcript = _transcript(state)
         result = await deps.tools.call(
             "create_ticket",
             {
@@ -589,12 +607,11 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         return {"reply": reply}
 
     async def save_memory(state: TurnState) -> dict[str, Any]:
-        await deps.memory.append_turn(
+        await deps.memory.record_reply(
             state["session_id"],
-            state["user_message"],
+            state["turn_id"],
             state.get("reply") or "",
             actions=_action_log(state.get("messages") or []),
-            turn_id=state.get("turn_id"),
         )
         return {}
 

@@ -7,7 +7,8 @@ class TurnState(TypedDict, total=False):
     user_id: str
     session_id: str
     user_message: str
-    history: list[dict[str, Any]]  # prior turns from Redis, plain text
+    history: list[dict[str, Any]]  # recent messages of the conversation, plain text
+    summary: str | None  # rolling summary of the turns before ``history``
     intent: str
     messages: list[dict[str, Any]]  # order agent transcript, Messages API param form
     pending_action: dict[str, Any] | None  # tool call awaiting human confirmation
@@ -19,3 +20,4 @@ class TurnState(TypedDict, total=False):
     over_budget: bool  # the conversation token limit was reached during this turn
     injection: dict[str, Any] | None  # injection-guard verdict on the customer's message
     long_term: list[str]  # recalled long-term memories about this customer
+    profile: str | None  # the customer's facts and profile

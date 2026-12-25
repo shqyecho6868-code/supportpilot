@@ -7,6 +7,8 @@ never accept a user id from the model or the request body.
 """
 
 import asyncio
+import base64
+import binascii
 import datetime as dt
 import json
 import logging
@@ -16,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
@@ -24,18 +26,37 @@ from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 from sse_starlette import EventSourceResponse
 
-from supportpilot.api.schemas import ChatRequest, ConfirmRequest, ConfirmResponse
+from supportpilot.api.schemas import (
+    ChatRequest,
+    ConfirmRequest,
+    ConfirmResponse,
+    CustomerMemory,
+    MessagePage,
+    SearchPage,
+    SessionPage,
+)
 from supportpilot.config import Settings, get_settings
-from supportpilot.db import create_pool
+from supportpilot.conversations import FAILED_REPLY, ConversationStore, SessionOwnershipError
+from supportpilot.db import create_pool, ensure_conversation_schema
+from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, build_graph
 from supportpilot.graph.builder import _action_log, pending_turn_record
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.llm import LLMClient, build_llm
 from supportpilot.llm.usage import metered
-from supportpilot.longterm import BackgroundTasks, LongTermMemory, build_long_term_memory, worth_remembering
+from supportpilot.longterm import (
+    BackgroundTasks,
+    LongTermMemory,
+    NullLongTermMemory,
+    build_long_term_memory,
+    remember_quietly,
+    worth_remembering,
+)
 from supportpilot.mcp_server import build_mcp_server
-from supportpilot.memory import ConversationMemory, SessionOwnershipError
+from supportpilot.memory import ConversationMemory
 from supportpilot.observability import configure_tracing
+from supportpilot.profile import CustomerProfiles
+from supportpilot.summarizer import ConversationSummarizer
 from supportpilot.tools import ToolGateway
 
 log = logging.getLogger("supportpilot")
@@ -51,6 +72,22 @@ class AppContext:
     long_term: LongTermMemory
     background: BackgroundTasks
     tracer: Any
+    store: ConversationStore
+    summarizer: ConversationSummarizer
+    profiles: CustomerProfiles
+    extractor: IdleExtractor | None  # None: extraction is off, or runs after every turn
+
+
+def _encode_cursor(at: dt.datetime, session_id: str) -> str:
+    return base64.urlsafe_b64encode(f"{at.isoformat()}|{session_id}".encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[dt.datetime, str]:
+    try:
+        at, _, session_id = base64.urlsafe_b64decode(cursor.encode()).decode().partition("|")
+        return dt.datetime.fromisoformat(at), session_id
+    except (ValueError, binascii.Error):
+        raise HTTPException(422, "Invalid cursor") from None
 
 
 def create_app(
@@ -68,9 +105,7 @@ def create_app(
         try:
             checkpointer = AsyncPostgresSaver(pool)
             await checkpointer.setup()
-            memory = ConversationMemory(
-                redis, max_messages=settings.memory_max_messages, ttl_seconds=settings.memory_ttl_seconds
-            )
+            await ensure_conversation_schema(pool)
             tracer = configure_tracing(
                 public_key=settings.langfuse_public_key,
                 secret_key=settings.langfuse_secret_key,
@@ -79,8 +114,36 @@ def create_app(
                 enabled=settings.langfuse_enabled,
             )
             lt_memory = long_term or build_long_term_memory(settings)
+            llm_client = llm or build_llm(settings)
+            on_idle = settings.long_term_memory_trigger == "session_idle" and not isinstance(
+                lt_memory, NullLongTermMemory
+            )
+            store = ConversationStore(
+                pool,
+                window_limit=settings.memory_hard_limit_messages,
+                settle_seconds=settings.settle_seconds,
+                extract_idle_seconds=settings.session_idle_seconds if on_idle else None,
+            )
+            memory = ConversationMemory(
+                redis,
+                store,
+                ttl_seconds=settings.memory_ttl_seconds,
+                cache_ttl_seconds=settings.history_cache_ttl_seconds,
+            )
+            profiles = CustomerProfiles(pool)
+            extractor = (
+                IdleExtractor(
+                    pool,
+                    store,
+                    lt_memory,
+                    gate=settings.long_term_memory_gate,
+                    settle_seconds=settings.settle_seconds,
+                )
+                if on_idle
+                else None
+            )
             deps = GraphDeps(
-                llm=llm or build_llm(settings),
+                llm=llm_client,
                 tools=ToolGateway(
                     build_mcp_server(pool, Retriever(pool, RetrievalConfig.from_settings(settings))),
                     guard=settings.injection_guard,
@@ -94,13 +157,36 @@ def create_app(
                 confirmation_ttl_seconds=settings.confirmation_ttl_seconds,
                 injection_guard=settings.injection_guard,
                 long_term=lt_memory,
+                profiles=profiles,
                 architecture=settings.agent_architecture,
             )
             background = BackgroundTasks()
             app.state.ctx = AppContext(
-                settings, pool, redis, memory, build_graph(deps, checkpointer), lt_memory, background, tracer
+                settings,
+                pool,
+                redis,
+                memory,
+                build_graph(deps, checkpointer),
+                lt_memory,
+                background,
+                tracer,
+                store,
+                ConversationSummarizer(
+                    store,
+                    llm_client,
+                    trigger=settings.summary_trigger_messages,
+                    keep=settings.memory_max_messages,
+                ),
+                profiles,
+                extractor,
             )
+            worker = asyncio.create_task(extractor.run()) if extractor else None
             yield
+            if extractor and worker:
+                extractor.stop()
+                # A batch cut off here keeps its lease and is picked up again after it expires.
+                await asyncio.wait({worker}, timeout=30)
+                worker.cancel()
             await background.drain()
         finally:
             tracer.flush()
@@ -163,18 +249,26 @@ def create_app(
             # Paused for confirmation: record the turn now, so it is in the conversation even if the
             # customer never answers. Completing the turn replaces this entry (same turn id).
             prompt, actions = pending_turn_record(values, state.interrupts[0].value["message"])
-            await ctx.memory.append_turn(session_id, user_message, prompt, actions=actions, turn_id=thread_id)
+            await ctx.memory.record_reply(
+                session_id, thread_id, prompt, actions=actions, status="awaiting_confirmation"
+            )
             result = {"thread_id": thread_id, **state.interrupts[0].value}
         else:
             reply = values.get("reply") or ""
             result = {"thread_id": thread_id, "reply": reply}
             actions = _action_log(values.get("messages") or [])
-            exchange = [{"role": "user", "content": user_message}, {"role": "assistant", "content": reply}]
-            if actions:
-                exchange[1]["content"] = f"{reply}\n(Actions taken: {'; '.join(actions)})"
-            if ctx.settings.long_term_memory_gate == "all" or worth_remembering(user_message, actions):
-                remember = ctx.long_term.remember(
-                    user_id, exchange, {"session_id": session_id, "thread_id": thread_id}
+            ctx.background.spawn(ctx.summarizer.maybe_summarize(session_id))
+            if ctx.settings.long_term_memory_trigger == "turn" and (
+                ctx.settings.long_term_memory_gate == "all" or worth_remembering(user_message, actions)
+            ):
+                exchange = [
+                    {"role": "user", "content": user_message},
+                    {"role": "assistant", "content": reply},
+                ]
+                if actions:
+                    exchange[1]["content"] = f"{reply}\n(Actions taken: {'; '.join(actions)})"
+                remember = remember_quietly(
+                    ctx.long_term, user_id, exchange, {"session_id": session_id, "thread_id": thread_id}
                 )
                 if ctx.settings.long_term_memory_sync:
                     await remember
@@ -197,6 +291,20 @@ def create_app(
         )
         return {"interrupted": bool(state.interrupts), "result": result, "usage": usage}
 
+    async def record_failure(ctx: AppContext, session_id: str, thread_id: str) -> None:
+        """A turn broke off: store what really happened, including changes that were already made."""
+        try:
+            state = await ctx.graph.aget_state({"configurable": {"thread_id": thread_id}})
+            if state.interrupts:
+                text, actions = pending_turn_record(state.values, state.interrupts[0].value["message"])
+                status = "awaiting_confirmation"
+            else:
+                text, actions = FAILED_REPLY, _action_log(state.values.get("messages") or [])
+                status = "failed"
+            await ctx.memory.record_reply(session_id, thread_id, text, actions=actions, status=status)
+        except Exception:  # noqa: BLE001 - the customer's message is stored already
+            log.exception("could not record the failure of turn %s", thread_id)
+
     @app.post("/chat")
     async def chat(
         body: ChatRequest,
@@ -204,18 +312,22 @@ def create_app(
         user_id: Annotated[str, Depends(current_user)],
     ) -> EventSourceResponse:
         session_id = body.session_id or uuid.uuid4().hex
+        thread_id = f"{session_id}:{uuid.uuid4().hex[:12]}"
         try:
-            await ctx.memory.claim(session_id, user_id)
+            # Stores the customer's message before anything can fail.
+            window = await ctx.memory.begin_turn(session_id, user_id, thread_id, body.message)
         except SessionOwnershipError:
             raise HTTPException(403, "This session belongs to another user") from None
+        if ctx.extractor and window.version == 0:  # a new conversation
+            await ctx.extractor.end_other_sessions(user_id, session_id)
 
-        thread_id = f"{session_id}:{uuid.uuid4().hex[:12]}"
         config = {"configurable": {"thread_id": thread_id}}
         initial = {
             "user_id": user_id,
             "session_id": session_id,
             "user_message": body.message,
-            "history": await ctx.memory.history(session_id),
+            "history": window.messages,
+            "summary": window.summary,
             "turn_id": thread_id,
             "tokens_used": await ctx.memory.tokens_used(session_id),
         }
@@ -250,6 +362,7 @@ def create_app(
                 await queue.put(sse("usage", done["usage"]))
             except Exception:
                 log.exception("chat turn failed (thread %s)", thread_id)
+                await record_failure(ctx, session_id, thread_id)
                 await queue.put(
                     sse(
                         "error",
@@ -307,10 +420,14 @@ def create_app(
             ):
                 # An expired request is resumed too, so the turn ends cleanly (nothing applied) and the
                 # conversation records that it expired.
-                await ctx.graph.ainvoke(Command(resume=decision), config)
-                await finish_turn(
-                    ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
-                )
+                try:
+                    await ctx.graph.ainvoke(Command(resume=decision), config)
+                    await finish_turn(
+                        ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
+                    )
+                except Exception:
+                    await record_failure(ctx, session_id, body.thread_id)
+                    raise
             ctx.tracer.flush()
             state = await ctx.graph.aget_state(config)
         finally:
@@ -342,6 +459,69 @@ def create_app(
             decision=body.decision,
             reply=state.values.get("reply"),
         )
+
+    # -- history and memory: always the signed-in customer's own --------------------------------------
+
+    @app.get("/sessions")
+    async def sessions(
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        cursor: str | None = None,
+    ) -> SessionPage:
+        before = _decode_cursor(cursor) if cursor else None
+        rows = await ctx.store.list_sessions(user_id, limit=limit + 1, before=before)
+        more, rows = len(rows) > limit, rows[:limit]
+        return SessionPage(
+            sessions=rows,
+            next_cursor=_encode_cursor(rows[-1]["last_active_at"], rows[-1]["session_id"]) if more else None,
+        )
+
+    @app.get("/sessions/search")
+    async def search_messages(
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+        q: Annotated[str, Query(min_length=1, max_length=200)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        before: Annotated[int | None, Query(ge=1, lt=2**63)] = None,
+    ) -> SearchPage:
+        rows = await ctx.store.search(user_id, q, limit=limit + 1, before=before)
+        more, rows = len(rows) > limit, rows[:limit]
+        return SearchPage(hits=rows, next_cursor=rows[-1]["id"] if more else None)
+
+    @app.get("/sessions/{session_id}/messages")
+    async def session_messages(
+        session_id: str,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+        turns: Annotated[int, Query(ge=1, le=100)] = 20,
+        before: Annotated[int | None, Query(ge=1, lt=2**63)] = None,
+    ) -> MessagePage:
+        rows = await ctx.store.messages_page(user_id, session_id, turns=turns + 1, before=before)
+        if rows is None:  # the same answer whether it does not exist or belongs to someone else
+            raise HTTPException(404, "Unknown session")
+        seqs = sorted({r["turn_seq"] for r in rows})
+        more, seqs = len(seqs) > turns, seqs[-turns:]
+        return MessagePage(
+            session_id=session_id,
+            messages=[r for r in rows if r["turn_seq"] in seqs],
+            next_cursor=seqs[0] if more else None,
+        )
+
+    @app.get("/memory")
+    async def show_memory(
+        ctx: Annotated[AppContext, Depends(get_ctx)], user_id: Annotated[str, Depends(current_user)]
+    ) -> CustomerMemory:
+        return CustomerMemory(
+            **await ctx.profiles.export(user_id), memories=await ctx.long_term.list_all(user_id)
+        )
+
+    @app.delete("/memory", status_code=204)
+    async def delete_memory(
+        ctx: Annotated[AppContext, Depends(get_ctx)], user_id: Annotated[str, Depends(current_user)]
+    ) -> None:
+        """Forget the customer: facts, profile, notes and memories. Conversations are kept."""
+        await ctx.profiles.clear(user_id, ctx.long_term)
 
     return app
 

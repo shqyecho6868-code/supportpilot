@@ -21,6 +21,7 @@ Variants:
     gated              background, only turns that can carry a durable fact (rule gate)
     cached             background, every turn, mem0's fixed prompt cached
     gated_cached       gated + cached
+    session_idle       one extraction per conversation once it is idle, cached (the default since 2026-12)
 """
 
 import argparse
@@ -65,7 +66,15 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "long_term_memory_cache": True,
         "long_term_memory_sync": False,
     },
+    "session_idle": {
+        "long_term_memory_trigger": "session_idle",
+        "long_term_memory_gate": "all",
+        "long_term_memory_cache": True,
+        "long_term_memory_sync": False,
+    },
 }
+for _settings in VARIANTS.values():
+    _settings.setdefault("long_term_memory_trigger", "turn")
 MODEL = "claude-haiku-5-5"
 REDIS_DB = 13
 BENCH_DB = "supportpilot_memory_bench"  # separate from the eval database
@@ -143,6 +152,16 @@ def _pct(values: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, round(q * (len(ordered) - 1)))]
 
 
+async def extract_idle(ctx) -> None:
+    """Extract every open conversation now, as if it had been idle long enough."""
+    if ctx.extractor is None:
+        return
+    async with ctx.pool.connection() as conn:
+        await conn.execute("UPDATE conversations SET extract_after = now() WHERE extract_after IS NOT NULL")
+    while await ctx.extractor.run_once():
+        pass
+
+
 async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
     from supportpilot.api.app import create_app
 
@@ -194,6 +213,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
                     if len(turns) >= 5 and all("error" in x for x in turns[-5:]):
                         sys.exit("ABORTED: 5 turns in a row failed (credit, network?); nothing saved")
                     print(f"  {case_id:9s} {t['seconds']:6.2f}s", flush=True)
+                await extract_idle(ctx)  # before the next case resets the conversations
             await ctx.background.drain(600)
             calls = PROCESS_METER.calls[before:]
 

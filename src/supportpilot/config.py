@@ -15,7 +15,15 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://supportpilot:supportpilot@localhost:5432/supportpilot"
     redis_url: str = "redis://localhost:6379/0"
 
+    # The model sees a rolling summary plus the recent messages in full. Past summary_trigger_messages
+    # the oldest are folded into the summary (background call, fast_model) until memory_max_messages
+    # are left; memory_hard_limit_messages caps the window if summaries keep failing.
     memory_max_messages: int = 20
+    summary_trigger_messages: int = 30
+    memory_hard_limit_messages: int = 60
+    # Redis: how long the copy of the window and the token count live after the last turn. Conversations
+    # themselves are kept in Postgres and do not expire.
+    history_cache_ttl_seconds: int = 3600
     memory_ttl_seconds: int = 86_400
 
     # Upper bound on model <-> tool round trips within a single user turn.
@@ -52,13 +60,17 @@ class Settings(BaseSettings):
     agentic_rag_max_rewrites: int = 2
 
     # Long-term memory (mem0, stored in pgvector): customer preferences and past issues across
-    # sessions. Uses fast_model to extract memories after each turn.
+    # sessions, extracted with fast_model.
     long_term_memory: bool = True
+    # "session_idle": extract once a conversation has been quiet for session_idle_seconds, over all its
+    # new turns. "turn": extract after every turn (before 2026-12; gate and cache apply to both).
+    long_term_memory_trigger: Literal["session_idle", "turn"] = "session_idle"
+    session_idle_seconds: int = 1800
     long_term_memory_top_k: int = 5
     # mem0 extraction (docs/eval-report.md, P5): cache mem0's fixed extraction prompt (default: -61%
     # cost per turn, recall unchanged); "rules" sends only turns that can carry a durable fact
     # (longterm.worth_remembering: a further -28%, but missed 2 of 22 facts, so off by default);
-    # sync awaits the extraction before the reply (only to measure the background path against).
+    # sync awaits the per-turn extraction before the reply (only to measure the background against).
     long_term_memory_gate: Literal["rules", "all"] = "all"
     long_term_memory_cache: bool = True
     long_term_memory_sync: bool = False
@@ -67,6 +79,12 @@ class Settings(BaseSettings):
 
     # Prompt-injection guard on customer messages and tool results.
     injection_guard: bool = True
+
+    @property
+    def settle_seconds(self) -> float:
+        """Age at which an unanswered turn counts as finished: its confirmation has expired by then,
+        with five minutes for an approval that arrived at the last moment to complete."""
+        return self.confirmation_ttl_seconds + 300
 
     # Langfuse tracing: on when both keys are set.
     langfuse_public_key: str | None = None

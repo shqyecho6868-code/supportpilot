@@ -5,6 +5,9 @@
 Streams replies token by token. When the agent asks for confirmation you can
 approve, reject, or skip (leave it pending, e.g. to restart the server and
 confirm later with `/confirm <thread_id> approve`).
+
+Earlier conversations: `/sessions` lists them, `/history [session_id]` prints one, `/search <words>`
+searches them, `/open <session_id>` continues one. `/memory` shows what is remembered about you.
 """
 
 import argparse
@@ -67,6 +70,31 @@ def send_confirm(client: httpx.Client, user: str, thread_id: str, decision: str)
     print(body.get("reply") or json.dumps(body, indent=2))
 
 
+def show(client: httpx.Client, user: str, command: str, arg: str, session: str) -> None:
+    """The read-only commands about earlier conversations and memory."""
+    headers = {"X-User-Id": user}
+    if command == "/sessions":
+        for s in client.get("/sessions", headers=headers).raise_for_status().json()["sessions"]:
+            print(f"{s['last_active_at'][:16]}  {s['session_id']}  ({s['message_count']})  {s['title']}")
+    elif command == "/search":
+        resp = client.get("/sessions/search", params={"q": arg}, headers=headers)
+        for h in resp.raise_for_status().json()["hits"]:
+            print(f"{h['created_at'][:16]}  {h['session_id']}  {h['role']}: {h['content'][:150]}")
+    elif command == "/memory":
+        print(json.dumps(client.get("/memory", headers=headers).raise_for_status().json(), indent=2))
+    else:
+        pages, before = [], None
+        while True:
+            params = {"before": before} if before else {}
+            resp = client.get(f"/sessions/{arg or session}/messages", params=params, headers=headers)
+            page = resp.raise_for_status().json()
+            pages.insert(0, page["messages"])
+            if (before := page["next_cursor"]) is None:
+                break
+        for m in (m for page in pages for m in page):
+            print(f"{m['created_at'][:16]}  {'you' if m['role'] == 'user' else 'bot'}> {m['content']}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--user", default="cust_001")
@@ -74,7 +102,10 @@ def main() -> None:
     parser.add_argument("--session", default=None)
     args = parser.parse_args()
     session = args.session or uuid.uuid4().hex[:12]
-    print(f"user={args.user} session={session}  (commands: /confirm <thread_id> approve|reject, /quit)")
+    print(
+        f"user={args.user} session={session}  (commands: /sessions, /history, /search, /open, /memory, "
+        "/confirm <thread_id> approve|reject, /quit)"
+    )
 
     with httpx.Client(base_url=args.url, timeout=120) as client:
         while True:
@@ -86,6 +117,17 @@ def main() -> None:
                 continue
             if message == "/quit":
                 break
+            command, _, arg = message.partition(" ")
+            if command == "/open" and arg.strip():
+                session = arg.strip()
+                print(f"now in session {session}")
+                continue
+            if command in ("/sessions", "/history", "/search", "/memory"):
+                try:
+                    show(client, args.user, command, arg.strip(), session)
+                except httpx.HTTPStatusError as exc:
+                    print(f"[HTTP {exc.response.status_code}] {exc.response.text}")
+                continue
             if message.startswith("/confirm"):
                 parts = message.split()
                 if len(parts) != 3:

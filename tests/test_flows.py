@@ -6,7 +6,7 @@ The same scenarios against real Claude live in tests/test_live_claude.py.
 
 import psycopg
 
-from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, chat, confirm, fetch_order
+from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, chat, confirm, fetch_order, stored_messages
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 NEW_1001 = {
@@ -197,7 +197,9 @@ async def test_reply_is_streamed_as_tokens(client):
 # --- Memory and auth -----------------------------------------------------------------
 
 
-async def test_turns_are_stored_in_short_term_memory(client):
+async def test_turns_are_stored_and_cached_with_a_ttl(client):
+    import json
+
     from redis.asyncio import Redis
 
     from tests.conftest import TEST_REDIS_URL
@@ -205,31 +207,24 @@ async def test_turns_are_stored_in_short_term_memory(client):
     first = await chat(client, ALICE, "List my orders", session_id="s-mem")
     await chat(client, ALICE, "What is your refund policy?", session_id="s-mem")
     redis = Redis.from_url(TEST_REDIS_URL)
-    history = await redis.lrange("sp:session:s-mem:history", 0, -1)
-    ttl = await redis.ttl("sp:session:s-mem:history")
+    cached = json.loads(await redis.get("sp:session:s-mem:window"))["messages"]
+    ttl = await redis.ttl("sp:session:s-mem:window")
     await redis.aclose()
-    assert len(history) == 4
-    assert first["reply"] in history[1].decode()
-    assert ttl > 0
+    history = await stored_messages("s-mem")
+    assert len(history) == len(cached) == 4
+    assert history[1]["content"] == cached[1]["content"] == first["reply"]
+    assert 0 < ttl <= 3600
 
 
 async def test_paused_turn_is_recorded_as_pending_then_replaced_on_confirmation(client):
-    import json
-
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     turn = await chat(client, ALICE, CHANGE_1001, session_id="s-hitl")
-    redis = Redis.from_url(TEST_REDIS_URL)
-    pending = [json.loads(x) for x in await redis.lrange("sp:session:s-hitl:history", 0, -1)]
+    pending = await stored_messages("s-hitl")
     assert len(pending) == 2
     assert pending[0]["content"] == CHANGE_1001
     assert "awaiting the customer's confirmation; it has NOT been applied" in pending[1]["actions"][-1]
 
     await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")
-    done = [json.loads(x) for x in await redis.lrange("sp:session:s-hitl:history", 0, -1)]
-    await redis.aclose()
+    done = await stored_messages("s-hitl")
     assert len(done) == 2  # replaced, not appended
     assert any("succeeded" in a for a in done[1]["actions"])
     assert "San Francisco" in done[1]["content"]
@@ -237,17 +232,9 @@ async def test_paused_turn_is_recorded_as_pending_then_replaced_on_confirmation(
 
 async def test_unconfirmed_turn_is_in_memory_for_the_next_turn(client):
     """P1 leftover: a customer who skips the confirmation and moves on must not lose that turn."""
-    import json
-
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     await chat(client, ALICE, CHANGE_1001, session_id="s-skip")
     await chat(client, ALICE, "What is the status of ORD-1002?", session_id="s-skip")
-    redis = Redis.from_url(TEST_REDIS_URL)
-    history = [json.loads(x) for x in await redis.lrange("sp:session:s-skip:history", 0, -1)]
-    await redis.aclose()
+    history = await stored_messages("s-skip")
     assert [h["role"] for h in history] == ["user", "assistant", "user", "assistant"]
     assert history[0]["content"] == CHANGE_1001
     assert "NOT been applied" in history[1]["actions"][-1]
@@ -278,19 +265,11 @@ async def test_health(client):
 
 
 async def test_memory_records_tool_calls_that_ran(client):
-    import json
-
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     turn = await chat(client, ALICE, CHANGE_1001, session_id="s-log")
     await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")
     await chat(client, ALICE, "What's the status of order ORD-2001?", session_id="s-log")
 
-    redis = Redis.from_url(TEST_REDIS_URL)
-    history = [json.loads(x) for x in await redis.lrange("sp:session:s-log:history", 0, -1)]
-    await redis.aclose()
+    history = await stored_messages("s-log")
     first_actions, second_actions = history[1]["actions"], history[3]["actions"]
     assert any(
         a.startswith("update_address(ORD-1001 -> 500 Market St") and "succeeded" in a for a in first_actions
@@ -301,17 +280,9 @@ async def test_memory_records_tool_calls_that_ran(client):
 
 
 async def test_rejected_change_is_logged_as_failed(client):
-    import json
-
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     turn = await chat(client, ALICE, CHANGE_1001, session_id="s-rej")
     await confirm(client, ALICE, turn["confirmation"]["thread_id"], "reject")
-    redis = Redis.from_url(TEST_REDIS_URL)
-    history = [json.loads(x) for x in await redis.lrange("sp:session:s-rej:history", 0, -1)]
-    await redis.aclose()
+    history = await stored_messages("s-rej")
     assert "FAILED: The customer declined" in history[1]["actions"][0]
 
 

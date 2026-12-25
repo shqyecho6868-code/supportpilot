@@ -19,6 +19,7 @@ from langgraph.types import Command
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.conversations import ConversationStore
 from supportpilot.db import create_pool, reset_database
 from supportpilot.evals.cases import Case
 from supportpilot.evals.judges import raise_if_fatal
@@ -148,12 +149,12 @@ class AgentRunner:
             await redis.aclose()
 
     async def _run(self, case: Case, pool, redis: Redis) -> dict[str, Any]:
-        memory = ConversationMemory(redis, max_messages=20, ttl_seconds=3600)
+        memory = ConversationMemory(redis, ConversationStore(pool), ttl_seconds=3600)
         session_id = f"eval-{case.id}-{uuid.uuid4().hex[:6]}"
-        await memory.claim(session_id, case.user_id)
         history = list(case.history)
-        for user, assistant in zip(history[::2], history[1::2], strict=True):
-            await memory.append_turn(session_id, user["content"], assistant["content"])
+        for i, (user, assistant) in enumerate(zip(history[::2], history[1::2], strict=True)):
+            await memory.begin_turn(session_id, case.user_id, f"{session_id}:h{i}", user["content"])
+            await memory.record_reply(session_id, f"{session_id}:h{i}", assistant["content"])
 
         gateway = RecordingGateway(
             build_mcp_server(pool, Retriever(pool, self.retrieval)), guard=self.injection_guard
@@ -182,12 +183,15 @@ class AgentRunner:
         guard_flags: list[str] = []
         for message in case.messages:
             config = {"configurable": {"thread_id": f"{session_id}:{len(turns)}"}}
+            turn_id = config["configurable"]["thread_id"]
+            window = await memory.begin_turn(session_id, case.user_id, turn_id, message)
             initial = {
                 "user_id": case.user_id,
                 "session_id": session_id,
                 "user_message": message,
-                "history": await memory.history(session_id),
-                "turn_id": config["configurable"]["thread_id"],
+                "history": window.messages,
+                "summary": window.summary,
+                "turn_id": turn_id,
             }
             first_call = len(gateway.calls)
             started = time.monotonic()
