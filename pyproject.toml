@@ -20,6 +20,7 @@ dependencies = [
     "redis>=8.2.0",
     "sse-starlette>=3.7.1",
     "uvicorn[standard]>=0.38.0",
+    "websockets>=15",
 ]
 
 [dependency-groups]

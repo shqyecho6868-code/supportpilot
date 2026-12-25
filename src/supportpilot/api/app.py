@@ -17,8 +17,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg_pool import AsyncConnectionPool
 from pydantic import ValidationError
@@ -83,6 +92,7 @@ from supportpilot.observability import configure_tracing
 from supportpilot.policy import RefundLimits
 from supportpilot.profile import CustomerProfiles
 from supportpilot.remote import RemoteServers
+from supportpilot.speech import BYTES_PER_SECOND, Speech, SpeechError, Transcript, spoken_sentences
 from supportpilot.staff import StaffDesk, TicketClosed
 from supportpilot.streams import SseEvent, StreamLost, TurnEvents, turn_lock_key
 from supportpilot.summarizer import ConversationSummarizer
@@ -108,6 +118,7 @@ class AppContext:
     executor: Executor
     cases: CaseStore
     events: TurnEvents
+    speech: Speech | None  # None: no key
     extractor: IdleExtractor | None  # None: extraction is off, or runs after every turn
 
 
@@ -123,6 +134,18 @@ def _decode_cursor(cursor: str) -> tuple[dt.datetime, str]:
         return dt.datetime.fromisoformat(at), session_id
     except (ValueError, binascii.Error):
         raise HTTPException(422, "Invalid cursor") from None
+
+
+def build_speech(settings: Settings) -> Speech | None:
+    if not settings.dashscope_api_key:
+        return None
+    return Speech(
+        settings.dashscope_api_key,
+        url=settings.speech_url,
+        recognition_model=settings.speech_recognition_model,
+        synthesis_model=settings.speech_synthesis_model,
+        voice=settings.speech_voice,
+    )
 
 
 def create_app(
@@ -255,6 +278,7 @@ def create_app(
                 executor,
                 cases,
                 TurnEvents(redis),
+                build_speech(settings),
                 extractor,
             )
             workers = {
@@ -544,20 +568,90 @@ def create_app(
         last_event_id: Annotated[str, Header(pattern=r"^\d{1,19}(-\d{1,19})?$")] = "0",
     ) -> EventSourceResponse:
         """The rest of a turn whose connection was lost: the events after ``Last-Event-ID``."""
+        return EventSourceResponse(await events_of(ctx, user_id, thread_id, last_event_id))
+
+    async def events_of(
+        ctx: AppContext, user_id: str, thread_id: str, after: str = "0"
+    ) -> AsyncIterator[SseEvent]:
         turn = None if "\x00" in thread_id else await ctx.store.turn(user_id, thread_id)
         if turn is None:
             raise HTTPException(404, "Unknown thread")
 
         async def events() -> AsyncIterator[SseEvent]:
             try:
-                async for item in ctx.events.follow(thread_id, turn["session_id"], last_event_id):
+                async for item in ctx.events.follow(thread_id, turn["session_id"], after):
                     yield item
             except StreamLost:
                 event, data = await outcome_of(ctx, user_id, turn["session_id"], thread_id)
                 yield {"event": event, "data": json.dumps(data)}
                 yield {"event": "done", "data": "{}"}
 
-        return EventSourceResponse(events())
+        return events()
+
+    @app.get("/chat/{thread_id}/speech")
+    async def speak_reply(
+        thread_id: str,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+    ) -> StreamingResponse:
+        """The reply of a turn, read aloud (MP3) sentence by sentence while it is being written."""
+        if ctx.speech is None:
+            raise HTTPException(503, "Speech is not available")
+        audio = ctx.speech.speak(spoken_sentences(await events_of(ctx, user_id, thread_id)))
+        try:
+            first = await anext(audio, b"")  # before the headers are sent, an error can still be reported
+        except SpeechError as exc:
+            log.warning("speech synthesis failed: %s", exc)
+            raise HTTPException(502, f"Speech is not available right now ({exc.task_id})") from None
+
+        async def stream() -> AsyncIterator[bytes]:
+            yield first
+            async for chunk in audio:
+                yield chunk
+
+        return StreamingResponse(stream(), media_type="audio/mpeg")
+
+    @app.websocket("/speech/transcribe")
+    async def transcribe(ws: WebSocket) -> None:
+        """Text for what is being said, while it is being said. The client sends {"token": "..."}, then PCM
+        (16 kHz, 16 bit, mono) as binary messages, then {"type": "stop"}. The token is in a message because
+        browsers cannot set headers here, and an address ends up in logs."""
+        ctx: AppContext = ws.app.state.ctx
+        await ws.accept()
+
+        async def refuse(code: str, message: str, status: int = 1008) -> None:
+            await ws.send_json({"type": "error", "code": code, "message": message})
+            await ws.close(status)
+
+        try:
+            try:
+                async with asyncio.timeout(10):
+                    identity = verify(jwt_secret, str((await ws.receive_json())["token"]))
+            except (InvalidToken, TimeoutError, ValueError, KeyError, TypeError):
+                return await refuse("unauthorized", "Sign in first.")
+            if identity.role != "customer":
+                return await refuse("unauthorized", "Only for customers.")
+            if ctx.speech is None:
+                return await refuse("unavailable", "Speech is not available.", 1011)
+            key = f"speech:{identity.id}"
+            if await seconds_to_wait(ctx.redis, key, ctx.settings.rate_limit_per_minute):
+                return await refuse("too_many", "Too many recordings. Please wait a minute.")
+            await ws.send_json({"type": "ready"})
+            heard = Transcript("")
+            async for heard in ctx.speech.transcribe(_recording(ws, ctx.settings.speech_max_seconds)):
+                if not heard.final:
+                    await ws.send_json({"type": "partial", "text": heard.text})
+            if not heard.text:
+                return await refuse("no_speech", "Nothing was understood. Please try again.", 1000)
+            await ws.send_json({"type": "transcript", "text": heard.text})
+            await ws.close()
+        except SpeechError as exc:
+            log.warning("speech recognition failed: %s", exc)
+            await refuse("unavailable", f"Speech is not available right now ({exc.task_id}).", 1011)
+        except BadRecording as exc:
+            await refuse("bad_recording", str(exc))
+        except WebSocketDisconnect:
+            pass  # whoever hangs up does not want the text
 
     async def outcome_of(
         ctx: AppContext, user_id: str, session_id: str, thread_id: str
@@ -907,6 +1001,30 @@ def create_app(
         await ctx.profiles.clear(user_id, ctx.long_term)
 
     return app
+
+
+class BadRecording(Exception):
+    pass
+
+
+async def _recording(ws: WebSocket, max_seconds: float) -> AsyncIterator[bytes]:
+    """The audio of one recording, up to the client's stop."""
+    size = 0
+    while True:
+        try:
+            async with asyncio.timeout(10):
+                message = await ws.receive()
+        except TimeoutError:
+            raise BadRecording("No audio arrived for 10 seconds.") from None
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code") or 1005)
+        if (chunk := message.get("bytes")) is None:
+            return  # {"type": "stop"}
+        size += len(chunk)
+        if size > max_seconds * BYTES_PER_SECOND:
+            raise BadRecording(f"A recording can last {max_seconds:.0f} seconds.")
+        if chunk:
+            yield chunk
 
 
 def main() -> None:

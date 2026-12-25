@@ -80,6 +80,14 @@ class Settings(BaseSettings):
     # gets its tokens from an identity provider.
     demo_login: bool = True
 
+    # Speech (speech.py): a provider of its own, because Claude has none. Without a key it is off.
+    dashscope_api_key: str | None = None
+    speech_url: str = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"  # Singapore
+    speech_recognition_model: str = "qwen-audio-3.1-asr-flash-streaming"
+    speech_synthesis_model: str = "qwen-audio-3.1-tts-flash"
+    speech_voice: str = "longanhuan_v3.1"  # speaks English; most other voices do not work in Singapore
+    speech_max_seconds: float = 60.0  # of one recording
+
     # Cases that take days (cases.py). The carrier signs its webhook calls with this secret. A forged call
     # could only make us look at a case early: what the carrier said is always fetched from the carrier.
     webhook_secret: str = "dev-secret"

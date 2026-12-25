@@ -168,6 +168,9 @@ flowchart LR
   the last id it saw and gets the rest, or the stored reply.
 - **Human agents get facts, not a summary.** What was done, what is open and what was refused is put together by
   code; their answer reaches the customer as a notification.
+- **Speech around the chat** ([docs/speech.md](docs/speech.md)). Words are recognised while they are spoken, and
+  a reply is read aloud from its first finished sentence. The agent only sees text, and saying "yes" confirms
+  nothing: money needs the button.
 - **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
@@ -343,7 +346,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 471 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 481 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -357,6 +360,7 @@ src/supportpilot/
   tools.py      ToolGateway and tool registry: the only place tools run; injects identity
   executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
   auth.py       signed tokens; staff.py: handover to human agents; streams.py: resuming an answer
+  speech.py     speech to text and back (Alibaba Cloud), around the chat
   cases.py      cases that take days: worker, notifications; webhooks.py: signatures
   remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
   graph/team.py agent team for long complaints; llm/jev.py: Jev, which decides who gets a message
@@ -386,6 +390,8 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 | POST | `/confirm` | `{thread_id, action_id, decision: approve \| reject}` answers one confirmation request; 409 if it was answered or replaced, 410 after `CONFIRMATION_TTL_SECONDS` |
 | POST | `/auth/login` | `{user_id}`: a token for 15 minutes, sent as `Authorization: Bearer ...` with every request. A mock |
 | GET | `/chat/{thread_id}/events` | the rest of an answer after `Last-Event-ID`, if the connection was lost |
+| WS | `/speech/transcribe` | `{token}`, then PCM (16 kHz, 16 bit, mono), then `{"type": "stop"}`; returns the text while it is spoken |
+| GET | `/chat/{thread_id}/speech` | the reply read aloud (MP3), sentence by sentence while it is written |
 | GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
 | GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
 | GET | `/sessions/search?q=` | full-text search over their own messages |
