@@ -79,13 +79,30 @@ async def test_expired_stream_is_answered_from_postgres(client):
     assert [n for n, _ in events] == ["final", "done"]
 
 
-async def test_process_that_died_is_reported_and_not_waited_for(client):
+async def test_process_that_died_is_reported_and_not_waited_for(client, monkeypatch):
+    monkeypatch.setattr("supportpilot.api.app.RENEW_SECONDS", 0)
     turn = await chat(client, ALICE, QUESTION, session_id="s")
     thread = turn["meta"]["thread_id"]
     await query("DELETE FROM messages WHERE role = 'assistant'")  # it never got to store an answer
     last = _ids((await _resume(client, thread)).text)[-1]
     events = parse_sse((await _resume(client, thread, last)).text)
     assert [n for n, _ in events] == ["error", "done"]
+
+
+async def test_running_turn_is_not_reported_as_failed_when_redis_was_emptied(make_client):
+    llm = Pausing()
+    client, app = await make_client(llm=llm, agent_architecture="single")
+    sending = asyncio.create_task(chat(client, ALICE, QUESTION, session_id="s"))
+    await llm.started.wait()
+    await app.state.ctx.redis.flushdb()
+    [row] = await query("SELECT turn_id FROM messages WHERE role = 'user'")
+    events = parse_sse((await _resume(client, row["turn_id"])).text)
+    assert events[-2][0] == "error" and "Still being answered" in events[-2][1]["message"]
+    assert await query("SELECT 1 FROM messages WHERE role = 'assistant'") == []
+    llm.go_on.set()
+    turn = await sending
+    events = parse_sse((await _resume(client, row["turn_id"], "9999999999999-0")).text)
+    assert events[0] == ("final", {"thread_id": row["turn_id"], "reply": turn["reply"]})
 
 
 async def test_question_is_repeated_after_a_break(client):

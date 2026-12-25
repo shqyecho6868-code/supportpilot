@@ -65,7 +65,7 @@ from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, answer_question, build_graph
 from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
-from supportpilot.limits import Busy, Lock, seconds_to_wait
+from supportpilot.limits import RENEW_SECONDS, Busy, Lock, seconds_to_wait
 from supportpilot.llm import LLMClient, build_llm
 from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import metered
@@ -450,22 +450,18 @@ def create_app(
             )
         session_id = body.session_id or uuid.uuid4().hex
         # Held until the turn is over: two turns at once would not see each other's messages.
-        turn_lock = None
         try:
-            turn_lock = await Lock.take(ctx.redis, turn_lock_key(session_id))
+            turn_lock = await Lock.take(ctx.redis, turn_lock_key(session_id), required=False)
         except Busy:
             raise HTTPException(409, "Your previous message is still being answered.") from None
-        except RedisError:
-            log.warning("Redis is unavailable; turns of %s are not kept apart", session_id)
         try:
             return await start_turn(ctx, user_id, session_id, body, turn_lock)
         except BaseException:
-            if turn_lock:
-                await turn_lock.release()
+            await turn_lock.release()
             raise
 
     async def start_turn(
-        ctx: AppContext, user_id: str, session_id: str, body: ChatRequest, turn_lock: Lock | None
+        ctx: AppContext, user_id: str, session_id: str, body: ChatRequest, turn_lock: Lock
     ) -> EventSourceResponse:
         thread_id = f"{session_id}:{uuid.uuid4().hex[:12]}"
         try:
@@ -525,8 +521,7 @@ def create_app(
                 message = await record_failure(ctx, user_id, session_id, thread_id)
                 await emit("error", {"thread_id": thread_id, "message": message})
             finally:
-                if turn_lock:
-                    await turn_lock.release()
+                await turn_lock.release()
                 ctx.tracer.flush()
                 await emit("done", {})
                 await queue.put(None)
@@ -567,13 +562,17 @@ def create_app(
     async def outcome_of(
         ctx: AppContext, user_id: str, session_id: str, thread_id: str
     ) -> tuple[str, dict[str, Any]]:
-        """How a turn ended, from Postgres. Nobody is working on it any more, unless Redis is down."""
+        """How a turn ended, from Postgres. Without a reply, it has failed if nobody holds its lock."""
+        try:
+            running = await ctx.redis.exists(turn_lock_key(session_id))
+            if not running and (await ctx.store.turn(user_id, thread_id))["status"] is None:
+                # Perhaps only the lock got lost: its holder puts it back within this time.
+                await asyncio.sleep(RENEW_SECONDS + 1)
+                running = await ctx.redis.exists(turn_lock_key(session_id))
+        except RedisError:
+            running = True  # perhaps
         turn = await ctx.store.turn(user_id, thread_id)
         if turn["status"] is None:
-            try:
-                running = await ctx.redis.exists(turn_lock_key(session_id))
-            except RedisError:
-                running = True  # perhaps
             if running:
                 return "error", {
                     "thread_id": thread_id,

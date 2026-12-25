@@ -45,6 +45,8 @@ stream that lives for 15 minutes; its id there is the SSE event id. After a brea
 | The turn waits for a confirmation | the question again |
 | Redis is down | chatting works, reconnecting does not |
 
+A client that reconnects in the moment a turn ends may get the final reply twice; it is the same one.
+
 ## What a human agent sees
 
 `GET /staff/tickets/{id}` puts the handover together **by code from what is on record**: what was done, what is
@@ -56,6 +58,8 @@ decides about money should not have to check whether the summary is true. The an
 uv run python scripts/staff.py                                   # open tickets
 uv run python scripts/staff.py TCK-1001 --reply "..." --close
 ```
+
+Sending the same answer twice without closing the ticket notifies the customer twice.
 
 Not built: a web page, shifts, assignment, and silencing the assistant while a human writes.
 

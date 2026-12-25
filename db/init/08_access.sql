@@ -48,7 +48,9 @@ BEGIN
         ('case_events',            'EXISTS (SELECT 1 FROM cases c WHERE c.id = case_id)'),
         ('ticket_replies',         'EXISTS (SELECT 1 FROM tickets t WHERE t.id = ticket_id)')
     ) AS rules(tab, visible) LOOP
-        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', rule.tab);
+        IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = rule.tab::regclass) THEN
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', rule.tab);  -- locks the table
+        END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_policies
                        WHERE schemaname = current_schema() AND tablename = rule.tab AND policyname = 'own_rows')
         THEN

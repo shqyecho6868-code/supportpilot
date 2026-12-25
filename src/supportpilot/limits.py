@@ -15,10 +15,13 @@ from redis.exceptions import RedisError
 log = logging.getLogger(__name__)
 
 _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
+# Also puts back a lock that got lost (Redis was emptied, or down when it was taken): the holder still works.
 _RENEW = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0"
+    "local holder = redis.call('get', KEYS[1]) "
+    "if not holder or holder == ARGV[1] then redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2]) end return 0"
 )
+LOCK_SECONDS = 15.0
+RENEW_SECONDS = LOCK_SECONDS / 3  # a lock that is missing for longer than this has no holder
 
 
 async def seconds_to_wait(redis: Redis, user_id: str, per_minute: int) -> int:
@@ -54,11 +57,19 @@ class Lock:
         self._renewing: asyncio.Task | None = None
 
     @classmethod
-    async def take(cls, redis: Redis, key: str, *, ttl_seconds: float = 15.0) -> "Lock":
-        """Raises Busy if the lock is taken and RedisError if Redis is down."""
+    async def take(
+        cls, redis: Redis, key: str, *, ttl_seconds: float = LOCK_SECONDS, required: bool = True
+    ) -> "Lock":
+        """Raises Busy if the lock is taken. If Redis is down: RedisError, or if the lock is not
+        ``required``, a lock that is set as soon as Redis is back."""
         lock = cls(redis, key, ttl_seconds)
-        if not await redis.set(key, lock._token, nx=True, px=int(ttl_seconds * 1000)):
-            raise Busy(key)
+        try:
+            if not await redis.set(key, lock._token, nx=True, px=int(ttl_seconds * 1000)):
+                raise Busy(key)
+        except RedisError:
+            if required:
+                raise
+            log.warning("Redis is unavailable; %s is not locked", key)
         lock._renewing = asyncio.create_task(lock._renew())
         return lock
 
