@@ -35,6 +35,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from supportpilot.actions import action_log
 from supportpilot.graph.prompts import (
     ACTION_LOG_PREFIX,
     CHITCHAT_PROMPT,
@@ -164,37 +165,6 @@ def _over_budget(state: TurnState, limit: int) -> bool:
     return state.get("tokens_used", 0) + (meter.total_tokens if meter else 0) >= limit
 
 
-def _describe_args(args: dict[str, Any]) -> str:
-    if "street" in args:
-        address = ", ".join(
-            str(args.get(k, "")) for k in ("street", "city", "state", "postal_code", "country")
-        )
-        return f"{args.get('order_id', '?')} -> {address}"
-    return ", ".join(f"{k}={v}" for k, v in args.items() if k != "description") or "-"
-
-
-def _action_log(messages: list[dict[str, Any]]) -> list[str]:
-    """Summarize every tool call that actually ran this turn, and how it ended."""
-    calls: dict[str, dict[str, Any]] = {}
-    log: list[str] = []
-    for message in messages:
-        if not isinstance(message["content"], list):
-            continue
-        for block in message["content"]:
-            if block["type"] == "tool_use":
-                calls[block["id"]] = block
-            elif block["type"] == "tool_result" and block["tool_use_id"] in calls:
-                call = calls[block["tool_use_id"]]
-                if block["is_error"]:
-                    outcome = "FAILED: " + block["content"].removeprefix(
-                        f"Error executing tool {call['name']}: "
-                    )
-                else:
-                    outcome = "succeeded"
-                log.append(f"{call['name']}({_describe_args(call['input'])}) {outcome[:200]}")
-    return log
-
-
 _CITATION = re.compile(r"\[([^\[\]]+? § [^\[\]]+?)\]")
 
 
@@ -225,15 +195,15 @@ def _emit_text(text: str) -> None:
     get_stream_writer()({"type": "token", "text": text})
 
 
-def pending_turn_record(values: dict[str, Any], prompt: str) -> tuple[str, list[str]]:
-    """What short-term memory stores for a turn paused at the confirmation step."""
-    action = values["pending_action"]
-    actions = _action_log(values.get("messages") or [])
-    actions.append(
-        f"{action['name']}({_describe_args(action['input'])}) is awaiting the customer's confirmation; "
-        "it has NOT been applied"
-    )
-    return prompt, actions
+def _confirmed(state: TurnState, outcome: dict[str, Any]) -> dict[str, Any]:
+    """Every tool_result of the assistant's turn in one user message, in call order."""
+    order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
+    results = [*state["pending_action"]["completed_results"], outcome]
+    results.sort(key=lambda r: order.index(r["tool_use_id"]))
+    return {
+        "messages": [*state["messages"], {"role": "user", "content": results}],
+        "pending_action": None,
+    }
 
 
 def _add_search(retrieval: dict[str, Any] | None, query: str, content: str) -> dict[str, Any]:
@@ -393,6 +363,19 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         user_id = state["user_id"]
         writer = get_stream_writer()
 
+        async def apply() -> dict[str, Any]:
+            result = await deps.tools.call(
+                action["name"], args, user_id=user_id, idempotency_key=action["idempotency_key"]
+            )
+            return _tool_result(action["tool_use_id"], result.content, result.is_error)
+
+        if await deps.memory.store.applied(user_id, action["idempotency_key"]):
+            # The process died after the change but before this step was saved. The same key only
+            # returns the stored result; the checks below would report that nothing was changed.
+            outcome = await apply()
+            writer({"type": "action_result", "decision": "approve", "is_error": outcome["is_error"]})
+            return _confirmed(state, outcome)
+
         # Pre-check so we never ask the customer to approve something that cannot happen.
         current = await deps.tools.call("get_order", {"order_id": args.get("order_id", "")}, user_id=user_id)
         precheck_error: str | None = None
@@ -435,23 +418,14 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             if decision == "approve" and expires_at and time.time() > expires_at:
                 decision = "expired"  # the API checks this too; this is the authoritative check
             if decision == "approve":
-                result = await deps.tools.call(
-                    action["name"], args, user_id=user_id, idempotency_key=action["idempotency_key"]
-                )
-                outcome = _tool_result(action["tool_use_id"], result.content, result.is_error)
+                outcome = await apply()
             elif decision == "expired":
                 outcome = _tool_result(action["tool_use_id"], CONFIRMATION_EXPIRED_RESULT, True)
             else:
                 outcome = _tool_result(action["tool_use_id"], DECLINED_RESULT, True)
             writer({"type": "action_result", "decision": decision, "is_error": outcome["is_error"]})
 
-        # Return every tool_result for the assistant turn in one user message, in call order.
-        order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
-        results = sorted([*action["completed_results"], outcome], key=lambda r: order.index(r["tool_use_id"]))
-        return {
-            "messages": [*state["messages"], {"role": "user", "content": results}],
-            "pending_action": None,
-        }
+        return _confirmed(state, outcome)
 
     async def search(query: str, user_id: str) -> list[dict[str, Any]]:
         with tracer.span("retrieval", as_type="retriever", input=query) as obs:
@@ -612,7 +586,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             state["session_id"],
             state["turn_id"],
             state.get("reply") or "",
-            actions=_action_log(state.get("messages") or []),
+            actions=action_log(state.get("messages") or []),
         )
         return {}
 

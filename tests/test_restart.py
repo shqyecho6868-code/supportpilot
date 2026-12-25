@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from redis.asyncio import Redis
 
 from tests.conftest import ALICE, TEST_DATABASE_URL, TEST_REDIS_URL, fetch_order, parse_sse
 
@@ -31,6 +32,7 @@ def _free_port() -> int:
 
 class Server:
     def __init__(self, port: int, llm_provider: str = "rule_based"):
+        self.app = "supportpilot.api.app:create_app"
         self.port = port
         self.llm_provider = llm_provider
         self.url = f"http://127.0.0.1:{port}"
@@ -46,7 +48,7 @@ class Server:
             "LONG_TERM_MEMORY": "false",
         }
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "supportpilot.api.app:create_app", "--factory",
+            [sys.executable, "-m", "uvicorn", self.app, "--factory",
              "--host", "127.0.0.1", "--port", str(self.port)],
             cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )  # fmt: skip
@@ -125,4 +127,32 @@ async def test_pending_confirmation_survives_restart(server):
         timeout=30,
     )
     assert resp.status_code == 409
+    assert (await fetch_order("ORD-1001"))["address_events"] == 1
+
+
+async def test_change_made_just_before_a_crash_is_not_reported_as_undone(server):
+    """Regression: the history went on saying "it has NOT been applied", and so did the memory."""
+    alice = {"X-User-Id": ALICE}
+    server.app = "tests.hanging_app:create_app"
+    server.start()
+    body = {"message": CHANGE, "session_id": "s-crash"}
+    resp = await _post(server, "/chat", json=body, headers=alice, timeout=30)
+    thread_id = dict(parse_sse(resp.text))["confirmation_required"]["thread_id"]
+    approve = {"json": {"thread_id": thread_id, "decision": "approve"}, "headers": alice}
+    with pytest.raises(httpx.ReadTimeout):  # the change is made; the answer never comes
+        await _post(server, "/confirm", **approve, timeout=3)
+    server.kill()
+    assert (await fetch_order("ORD-1001"))["address_events"] == 1
+
+    server.app = "supportpilot.api.app:create_app"
+    server.start()
+    async with httpx.AsyncClient(base_url=server.url, headers=alice) as client:
+        [_, reply] = (await client.get("/sessions/s-crash/messages")).json()["messages"]
+    assert reply["status"] == "failed" and "the shipping address was changed" in reply["content"]
+    assert reply["actions"][-1].endswith("succeeded")
+
+    async with Redis.from_url(TEST_REDIS_URL) as redis:
+        await redis.delete(f"sp:lock:confirm:{thread_id}")  # held by the dead process for two minutes
+    again = await _post(server, "/confirm", **approve, timeout=30)
+    assert again.status_code == 200 and "was changed" in again.json()["reply"]
     assert (await fetch_order("ORD-1001"))["address_events"] == 1

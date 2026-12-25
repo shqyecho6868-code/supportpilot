@@ -141,7 +141,8 @@ flowchart LR
   and a turn has one reply row however it ends. The model sees a rolling summary plus the recent
   messages in full: past 30 messages the oldest are summarized in the background until 20 are left.
   Redis only holds a copy of that window (one hour), tagged with the conversation's version, so it can
-  be flushed at any time.
+  be flushed at any time. If the process dies in the middle of a turn, its record is completed from the
+  checkpoint and the idempotency keys, so a change that was made is never reported as "not applied".
 - **Long-term memory** has three parts. mem0 keeps loose memories, extracted once a conversation has
   been idle for 30 minutes (or when the customer opens a new one). `customer_facts` keeps a few
   single-valued fields with validity dates: a new home address closes the old one instead of
@@ -307,7 +308,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 257 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 279 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -324,6 +325,7 @@ src/supportpilot/
   guard.py      prompt-injection scan of messages, tool results and memories
   conversations.py  conversations in Postgres; memory.py: the model's window and its Redis copy
   summarizer.py rolling summary; extraction.py: mem0 extraction of idle conversations
+  actions.py    log of what a turn really did; recovery.py: the same for a turn cut off by a crash
   longterm.py   long-term memory (mem0); profile.py: daily notes, customer facts, profile
   observability.py  Langfuse tracing (no-op without keys)
   evals/        eval runner, metrics and judges (supportpilot-eval)

@@ -17,8 +17,11 @@ stable and always given to the agent. When they disagree the newer statement win
 same-day tie goes to the facts (``CUSTOMER_PROFILE_CONTEXT``): the job runs once a day, so a fact can be
 older than what the customer said an hour ago.
 
-Runs are safe to repeat: a day is redone only if it has turns its note has not read, days are
-processed in order, and an advisory lock keeps two runs from overlapping.
+Runs are safe to repeat: only turns that a day's note has not read are processed, days in order, and an
+advisory lock keeps two runs from overlapping. A busy day is read in several calls, each saved on its
+own, so no call grows without limit. If the model is down, the day waits for the next run. If it
+refuses or returns something unusable, asking again rarely helps: the call is repeated with half the
+turns until the one that causes it is alone, and that turn is left out.
 """
 
 import argparse
@@ -52,6 +55,10 @@ FACT_KEYS = {
     "membership": "Larkspur Plus status as they describe it",
 }
 MAX_VALUE = 200
+MAX_TURNS = 40  # turns per call
+MAX_CHARS = 60_000  # and characters per call
+MAX_UNUSABLE = 3  # unusable answers on a single turn before it is left out
+MAX_LEFT_OUT = 5  # turns left out before the rest of that day is given up
 # What a message must mention before it can withdraw a fact.
 _TOPIC = {
     "preferred_name": r"name|call me",
@@ -69,7 +76,8 @@ from one day. Return:
 note: at most 80 words, in English, on what this customer wanted, what was actually done and what is
 still open. Only the "actions" field proves that something was done; a promise by the assistant or a
 claim by the customer does not. Use an empty string if the day holds nothing worth knowing later
-(greetings, general policy questions).
+(greetings, general policy questions). If you get a note so far, the messages continue that day:
+return one note that covers both.
 
 facts: durable facts the customer stated about themselves, only for these keys:
 {chr(10).join(f"- {k}: {v}" for k, v in FACT_KEYS.items())}
@@ -131,11 +139,8 @@ class JobReport:
     days: int = 0
     failed: list[str] = field(default_factory=list)
     skipped_open: int = 0  # days with a turn that can still change; the next run picks them up
+    left_out: int = 0  # turns no usable answer could be had for
     locked: bool = False
-
-
-class IncompleteOutput(RuntimeError):
-    """The model refused or returned something unusable; the day stays undone."""
 
 
 _WORD = re.compile(r"[^\W\d_]+")
@@ -201,8 +206,11 @@ class CustomerProfiles:
             facts = await cur.fetchall()
             summary, updated = await self._summary(conn, user_id)
         lines = []
+        now = {f["key"]: f["value"].casefold() for f in facts if f["until"] is None}
         for f in facts:
             label = f["key"].replace("_", " ")
+            if f["until"] is not None and f["value"].casefold() == now.get(f["key"]):
+                continue  # they moved back: it is current again
             if f["until"] is None:
                 line = f"- {label}: {f['value']} (since {f['since']})"
             else:
@@ -278,6 +286,16 @@ class CustomerProfiles:
                 (user_id, turn_id),
             )
             return await cur.fetchone() is not None
+
+    async def day_note(self, user_id: str, day: dt.date) -> tuple[str, int]:
+        """The day's note so far and the last turn it has read ('' and 0 if there is none)."""
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT content, covered_through FROM daily_notes WHERE user_id = %s AND note_date = %s",
+                (user_id, day),
+            )
+            row = await cur.fetchone()
+        return (row["content"], row["covered_through"]) if row else ("", 0)
 
     # -- written by the daily job -----------------------------------------------------------------
 
@@ -361,7 +379,7 @@ class DailyJob:
                     if user in blocked:
                         continue
                     try:
-                        if await self._process(user, date):
+                        if await self._process(user, date, report):
                             report.days += 1
                         else:
                             report.skipped_open += 1
@@ -395,58 +413,101 @@ class DailyJob:
             )
             return [(r["user_id"], r["day"]) for r in await cur.fetchall()]
 
-    async def _process(self, user_id: str, day: dt.date) -> bool:
+    async def _process(self, user_id: str, day: dt.date, report: JobReport) -> bool:
+        """Read the day's new turns. False if one of them is still open."""
         async with self._pool.connection() as conn:
             cur = await conn.execute("SELECT clock_timestamp() AS now")
             started_at = (await cur.fetchone())["now"]
-            turns = await self._store.turns_on(conn, user_id, day)
-            old_profile, _ = await self._profiles._summary(conn, user_id)
-        if not turns:
+        turns = await self._store.turns_on(user_id, day)
+        if turns is None:
             return False
+        note, covered = await self._profiles.day_note(user_id, day)
+        rest = [t for t in turns if t.seq > covered]
+        size, unusable, left_out = MAX_TURNS, 0, 0
         with (
             metered() as meter,
-            get_tracer().trace("daily_memory", user_id=user_id, tags=["memory"], metadata={"day": str(day)})
-            as root,
-        ):  # fmt: skip
-            result = await self._ask(
-                "daily_note",
-                DAILY_NOTE_PROMPT,
-                f"<messages>\n{render_turns(turns)}\n</messages>",
-                _NOTE_SCHEMA,
-            )
-            note = storable(result["note"])
-            facts = checked_facts(result["facts"], turns)
-            profile = None
-            if note:
-                merged = await self._ask(
-                    "profile_update",
-                    PROFILE_PROMPT,
-                    f"<profile>\n{old_profile or '(empty)'}\n</profile>\n\n"
-                    f'<note day="{day}">\n{note}\n</note>',
-                    _PROFILE_SCHEMA,
+            get_tracer().trace(
+                "daily_memory", user_id=user_id, tags=["memory"], metadata={"day": str(day)}
+            ) as root,
+        ):
+            while rest:
+                batch = _first_batch(rest, size)
+                answer = await self._note(batch, note)
+                facts, profile = [], None
+                if answer is not None:
+                    size, unusable = min(2 * size, MAX_TURNS), 0
+                    facts = checked_facts(answer["facts"], batch)
+                    if new := storable(answer["note"]):
+                        note = new
+                        profile = await self._merged_profile(user_id, day, note)
+                elif len(batch) > 1:
+                    size = len(batch) // 2
+                    continue
+                else:
+                    unusable += 1
+                    if unusable < MAX_UNUSABLE:
+                        continue
+                    unusable, left_out = 0, left_out + 1
+                    if left_out == MAX_LEFT_OUT:
+                        batch = rest
+                    report.left_out += len(batch)
+                    log.error(
+                        "no usable daily note for %s on %s: left out turns %s to %s",
+                        user_id, day, batch[0].seq, batch[-1].seq,
+                    )  # fmt: skip
+                saved = await self._profiles.save_day(
+                    user_id,
+                    day,
+                    note=note,
+                    covered_through=batch[-1].seq,
+                    facts=facts,
+                    profile=profile,
+                    started_at=started_at,
                 )
-                if merged["changed"]:
-                    profile = storable(merged["profile"]) or None
-            await self._profiles.save_day(
-                user_id,
-                day,
-                note=note,
-                covered_through=turns[-1].seq,
-                facts=facts,
-                profile=profile,
-                started_at=started_at,
-            )
-            root.update(output={"note": note, "facts": [f.key for f in facts], "profile": profile},
-                        metadata={"cost_usd": round(meter.cost, 6)})  # fmt: skip
+                if not saved:  # the customer deleted their memory
+                    break
+                rest = rest[len(batch) :]
+            root.update(output={"note": note}, metadata={"cost_usd": round(meter.cost, 6)})
         return True
 
-    async def _ask(self, name: str, system: str, content: str, schema: dict[str, Any]) -> dict[str, Any]:
-        result = await self._llm.structured(
+    async def _note(self, turns: list[Turn], note: str) -> dict[str, Any] | None:
+        content = f"<messages>\n{render_turns(turns)}\n</messages>"
+        if note:
+            content = f"<note_so_far>\n{note}\n</note_so_far>\n\n{content}"
+        return await self._ask("daily_note", DAILY_NOTE_PROMPT, content, _NOTE_SCHEMA)
+
+    async def _merged_profile(self, user_id: str, day: dt.date, note: str) -> str | None:
+        """The profile with the note worked in; None to leave it as it is."""
+        async with self._pool.connection() as conn:
+            old, _ = await self._profiles._summary(conn, user_id)
+        merged = await self._ask(
+            "profile_update",
+            PROFILE_PROMPT,
+            f'<profile>\n{old or "(empty)"}\n</profile>\n\n<note day="{day}">\n{note}\n</note>',
+            _PROFILE_SCHEMA,
+        )
+        if merged is None:
+            log.warning("no usable profile update for %s on %s; the note is kept", user_id, day)
+            return None
+        return (storable(merged["profile"]) or None) if merged["changed"] else None
+
+    async def _ask(
+        self, name: str, system: str, content: str, schema: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """None if the model refused or returned something unusable; raises if it could not be reached."""
+        return await self._llm.structured(
             name, system, [{"role": "user", "content": content}], schema, max_tokens=1500
         )
-        if result is None:
-            raise IncompleteOutput(name)
-        return result
+
+
+def _first_batch(turns: list[Turn], size: int) -> list[Turn]:
+    """The first turns that fit in one call; always at least one."""
+    chars = 0
+    for n, turn in enumerate(turns[:size]):
+        chars += len(render_turns([turn]))
+        if n and chars > MAX_CHARS:
+            return turns[:n]
+    return turns[:size]
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -478,6 +539,7 @@ async def _main(args: argparse.Namespace) -> int:
         return 0
     print(
         f"days processed: {report.days}, still open: {report.skipped_open}, failed: {len(report.failed)}, "
+        f"turns left out: {report.left_out}, "
         f"cost: ${PROCESS_METER.cost:.4f}"
     )
     for item in report.failed:

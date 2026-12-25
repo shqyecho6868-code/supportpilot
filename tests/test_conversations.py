@@ -5,7 +5,8 @@ import asyncio
 import pytest
 from redis.asyncio import Redis
 
-from supportpilot.conversations import FAILED_REPLY, NO_REPLY, ConversationStore, SessionOwnershipError
+from supportpilot.actions import FAILED_REPLY
+from supportpilot.conversations import NO_REPLY, ConversationStore, SessionOwnershipError
 from supportpilot.db import ensure_conversation_schema
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.memory import ConversationMemory

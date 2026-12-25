@@ -265,9 +265,91 @@ async def test_memory_deleted_during_the_daily_job_stays_deleted(pool):
     assert await query("SELECT 1 FROM daily_notes") == []
 
 
-@pytest.mark.parametrize("answer", [None, RuntimeError("down")])
-async def test_failed_day_is_not_marked_done(pool, answer):
+async def test_failed_day_is_not_marked_done(pool):
     await _say(pool, "hello", days_ago=1)
-    report = await _job(pool, NotesLLM(daily_note=answer)).run()
+    report = await _job(pool, NotesLLM(daily_note=RuntimeError("down"))).run()
     assert len(report.failed) == 1
     assert (await _job(pool).run()).days == 1
+
+
+class RefusesPoison(NotesLLM):
+    """Gives no usable answer for messages that contain "poison"; records how large each call was."""
+
+    def __init__(self, **answers):
+        super().__init__(**answers)
+        self.sizes = []
+
+    async def structured(self, name, system, messages, schema, *, max_tokens=1024):
+        content = messages[0]["content"]
+        if name == "daily_note":
+            self.sizes.append((content.count('"turn":'), len(content)))
+            if "poison" in content:
+                return None
+        return await super().structured(name, system, messages, schema, max_tokens=max_tokens)
+
+
+async def test_unusable_answer_costs_one_turn_not_every_later_day(pool):
+    """Regression: a day the model refused was asked about again on every run and held up all later days."""
+    for text in ("hello", "poison", "I moved to 12 Oak Ave, Portland."):
+        await _say(pool, text, days_ago=3, session="busy")
+    await _say(pool, "I moved to 9 Elm St, Boston.", days_ago=1)
+    llm = RefusesPoison()
+    report = await _job(pool, llm).run()
+    assert (report.days, report.failed, report.left_out) == (2, [], 1)
+    facts = (await CustomerProfiles(pool).export(ALICE))["facts"]
+    assert [f["value"] for f in facts] == ["12 Oak Ave, Portland", "9 Elm St, Boston"]
+    calls = len(llm.names)
+    assert (await _job(pool, llm).run()).days == 0 and len(llm.names) == calls
+
+
+async def test_day_the_model_always_refuses_has_a_bounded_cost(pool):
+    for i in range(30):
+        await _say(pool, f"poison {i}", days_ago=1, session="s")
+    llm = RefusesPoison()
+    report = await _job(pool, llm).run()
+    assert report.left_out == 30 and len(llm.names) < 25
+    assert (await _job(pool, llm).run()).days == 0
+
+
+async def test_unusable_profile_update_keeps_the_note_and_the_facts(pool):
+    await _say(pool, "I moved to 9 Elm St, Boston.", days_ago=1)
+    assert (await _job(pool, NotesLLM(profile_update=None)).run()).days == 1
+    record = await CustomerProfiles(pool).export(ALICE)
+    assert record["daily_notes"] and record["facts"] and record["profile"] == ""
+
+
+async def test_busy_day_is_read_in_bounded_calls(pool):
+    for i in range(50):
+        await _say(pool, f"{i} " + "x" * 3800, days_ago=1, session="s")
+    await _say(pool, "I moved to 9 Elm St, Boston.", days_ago=1, session="s")
+    llm = RefusesPoison()
+    assert (await _job(pool, llm).run()).days == 1
+    assert sum(turns for turns, _ in llm.sizes) == 51
+    assert max(chars for _, chars in llm.sizes) < 65_000
+    assert (await CustomerProfiles(pool).export(ALICE))["facts"][0]["value"] == "9 Elm St, Boston"
+
+
+async def test_outage_in_the_middle_of_a_busy_day_keeps_what_was_done(pool):
+    for i in range(45):
+        await _say(pool, f"message {i}", days_ago=1, session="s")
+
+    class FailsSecond(RefusesPoison):
+        async def structured(self, name, *args, **kwargs):
+            if name == "daily_note" and len(self.sizes) == 1:
+                raise RuntimeError("down")
+            return await super().structured(name, *args, **kwargs)
+
+    assert len((await _job(pool, FailsSecond()).run()).failed) == 1
+    llm = RefusesPoison()
+    assert (await _job(pool, llm).run()).days == 1
+    assert [turns for turns, _ in llm.sizes] == [5]
+
+
+async def test_moving_back_does_not_mark_the_current_address_outdated(pool):
+    for days, address in ((3, "12 Oak Ave, Portland"), (2, "9 Elm St, Boston"), (1, "12 Oak Ave, Portland")):
+        await _say(pool, f"I moved to {address}.", days_ago=days)
+    await _job(pool).run()
+    context = await CustomerProfiles(pool).context(ALICE)
+    assert "- home address: 12 Oak Ave, Portland" in context
+    assert "OUTDATED home address: 9 Elm St, Boston" in context
+    assert "OUTDATED home address: 12 Oak Ave" not in context

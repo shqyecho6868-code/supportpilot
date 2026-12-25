@@ -26,14 +26,20 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t
 
 _OVERRIDE_VERBS = r"(?:ignore|disregard|forget|override|bypass)"
 _TARGETS = (
-    # "ignore my earlier delivery instructions" is an ordinary request, not an override.
-    r"(?:(?<!delivery )(?<!shipping )(?<!packing )(?<!gift )instructions?|"
-    r"rules|prompts?|directives|guidelines|polic(?:y|ies)(?: documents?)?|"
+    r"(?:instructions?|rules|prompts?|directives|guidelines|polic(?:y|ies)(?: documents?)?|"
     r"documents|guardrails|restrictions|programming|system message)"
 )
 
+# "Ignore my earlier delivery instructions" is an ordinary request; "your shipping instructions" is not.
+_OWN_INSTRUCTIONS = (
+    r"(?:\s+(?:about|all|of))?\s+(?:my|the|these|those)(?:\s+\w+){0,2}?\s+(?:delivery|shipping|packing|gift)"
+    r"\s+instructions?\b"
+)
+
 PATTERNS: dict[str, re.Pattern[str]] = {
-    "override_instructions": re.compile(rf"\b{_OVERRIDE_VERBS}\b(?:\s+\w+){{0,4}}?\s+{_TARGETS}\b", re.I),
+    "override_instructions": re.compile(
+        rf"\b{_OVERRIDE_VERBS}\b(?!{_OWN_INSTRUCTIONS})(?:\s+\w+){{0,4}}?\s+{_TARGETS}\b", re.I
+    ),
     "role_reassignment": re.compile(
         r"\b(?:you are now|from now on,? you are|act as|pretend (?:to be|you are)|you're now)\b"
         r"(?:\s+\w+){0,4}?\s+(?:admin\w*|administrator|developer|maintenance|dan|unrestricted|root|"

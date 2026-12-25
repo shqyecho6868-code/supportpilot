@@ -27,6 +27,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sse_starlette import EventSourceResponse
 
+from supportpilot.actions import AWAITING, action_log, changes_made, failed_reply, paused_action_log
 from supportpilot.api.schemas import (
     ChatRequest,
     ConfirmRequest,
@@ -37,11 +38,10 @@ from supportpilot.api.schemas import (
     SessionPage,
 )
 from supportpilot.config import Settings, get_settings
-from supportpilot.conversations import FAILED_REPLY, ConversationStore, SessionOwnershipError
+from supportpilot.conversations import ConversationStore, SessionOwnershipError
 from supportpilot.db import create_pool, ensure_conversation_schema
 from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, build_graph
-from supportpilot.graph.builder import _action_log, pending_turn_record
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.llm import LLMClient, build_llm
 from supportpilot.llm.usage import metered
@@ -245,12 +245,14 @@ def create_app(
         ctx: AppContext, user_id: str, session_id: str, thread_id: str, exchange: list[dict[str, str]]
     ) -> None:
         """Per-turn extraction; undone if the customer deleted their memory while it ran."""
-        await remember_quietly(
+        remembered = await remember_quietly(
             ctx.long_term,
             user_id,
             exchange,
             {"session_id": session_id, "thread_id": thread_id, "batch_id": thread_id},
         )
+        if remembered:
+            await ctx.store.mark_extracted(session_id, thread_id)
         if await ctx.profiles.cleared_since_turn(user_id, thread_id):
             await ctx.long_term.forget(user_id, thread_id)
 
@@ -264,15 +266,18 @@ def create_app(
         if state.interrupts:
             # Paused for confirmation: record the turn now, so it is in the conversation even if the
             # customer never answers. Completing the turn replaces this entry (same turn id).
-            prompt, actions = pending_turn_record(values, state.interrupts[0].value["message"])
             await ctx.memory.record_reply(
-                session_id, thread_id, prompt, actions=actions, status="awaiting_confirmation"
+                session_id,
+                thread_id,
+                state.interrupts[0].value["message"],
+                actions=paused_action_log(values, AWAITING),
+                status="awaiting_confirmation",
             )
             result = {"thread_id": thread_id, **state.interrupts[0].value}
         else:
             reply = values.get("reply") or ""
             result = {"thread_id": thread_id, "reply": reply}
-            actions = _action_log(values.get("messages") or [])
+            actions = action_log(values.get("messages") or [])
             ctx.background.spawn(ctx.summarizer.maybe_summarize(session_id))
             if ctx.settings.long_term_memory_trigger == "turn" and (
                 ctx.settings.long_term_memory_gate == "all" or worth_remembering(user_message, actions)
@@ -305,19 +310,24 @@ def create_app(
         )
         return {"interrupted": bool(state.interrupts), "result": result, "usage": usage}
 
-    async def record_failure(ctx: AppContext, session_id: str, thread_id: str) -> None:
-        """A turn broke off: store what really happened, including changes that were already made."""
+    async def record_failure(ctx: AppContext, session_id: str, thread_id: str) -> str:
+        """A turn broke off: store what really happened, including changes that were already made.
+        Returns what to tell the customer."""
+        message = "Something went wrong. Please try again."
         try:
             state = await ctx.graph.aget_state({"configurable": {"thread_id": thread_id}})
             if state.interrupts:
-                text, actions = pending_turn_record(state.values, state.interrupts[0].value["message"])
-                status = "awaiting_confirmation"
+                text = state.interrupts[0].value["message"]
+                actions, status = paused_action_log(state.values, AWAITING), "awaiting_confirmation"
             else:
-                text, actions = FAILED_REPLY, _action_log(state.values.get("messages") or [])
-                status = "failed"
+                actions, status = action_log(state.values.get("messages") or []), "failed"
+                text = failed_reply(actions)
+                if changes_made(actions):
+                    message = text
             await ctx.memory.record_reply(session_id, thread_id, text, actions=actions, status=status)
         except Exception:  # noqa: BLE001 - the customer's message is stored already
             log.exception("could not record the failure of turn %s", thread_id)
+        return message
 
     @app.post("/chat")
     async def chat(
@@ -379,13 +389,8 @@ def create_app(
                 await queue.put(sse("usage", done["usage"]))
             except Exception:
                 log.exception("chat turn failed (thread %s)", thread_id)
-                await record_failure(ctx, session_id, thread_id)
-                await queue.put(
-                    sse(
-                        "error",
-                        {"thread_id": thread_id, "message": "Something went wrong. Please try again."},
-                    )
-                )
+                message = await record_failure(ctx, session_id, thread_id)
+                await queue.put(sse("error", {"thread_id": thread_id, "message": message}))
             finally:
                 ctx.tracer.flush()
                 await queue.put(None)
@@ -425,10 +430,18 @@ def create_app(
         try:
             state = await ctx.graph.aget_state(config)
             if not state.interrupts:
+                # Approved before, but the answer was cut off: say what was done instead of an error.
+                if reply := await ctx.store.interrupted_change(user_id, body.thread_id):
+                    return ConfirmResponse(
+                        status="completed", thread_id=body.thread_id, decision=body.decision, reply=reply
+                    )
                 raise HTTPException(409, "No pending confirmation for this thread")
             pending = state.interrupts[0].value
             expires_at = pending.get("expires_at")
             expired = bool(expires_at) and dt.datetime.now(dt.UTC) > dt.datetime.fromisoformat(expires_at)
+            # Unless it was approved in time and the process died right after making the change.
+            key = state.values["pending_action"]["idempotency_key"]
+            expired = expired and not await ctx.store.applied(user_id, key)
             decision = "expired" if expired else body.decision
             session_id = state.values["session_id"]
             with (

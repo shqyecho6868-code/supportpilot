@@ -3,6 +3,8 @@
 * The customer's message is written before any model call, so a failure cannot lose it.
 * A turn has at most one reply row. A turn paused for confirmation writes it as
   ``awaiting_confirmation``; approving, rejecting or expiring replaces it (same ``turn_id``).
+* A turn cut off by a crash gets its reply row from what survived (``recovery.py``) before anything
+  reads it, so the history and the memory built from it say what was really done.
 * Every read and write is scoped by the signed-in customer. A session id belongs to whoever used it
   first, for good.
 * Nothing here is trimmed: the model sees a window (``memory.py``), the customer can read it all.
@@ -13,17 +15,21 @@ row first, so within one conversation ids are committed in order and a "covered 
 """
 
 import datetime as dt
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from psycopg import AsyncConnection
 from psycopg.types.json import Json
 from psycopg_pool import AsyncConnectionPool
+
+from supportpilot.actions import FAILED_REPLY, changes_made
+from supportpilot.recovery import TurnRecovery
+
+log = logging.getLogger(__name__)
 
 ReplyStatus = Literal["completed", "awaiting_confirmation", "failed"]
 
 NO_REPLY = "(No reply was sent to this message.)"
-FAILED_REPLY = "Something went wrong and this request was not finished. Please try again."
 
 
 class SessionOwnershipError(Exception):
@@ -62,13 +68,12 @@ def _clean(text: str) -> str:
     return text.replace("\x00", "")  # Postgres text cannot hold NUL
 
 
-# A turn whose reply can still change must not be summarized or extracted yet. One left waiting (or
-# cut off by a crash) counts as finished once its confirmation has expired: nothing was applied.
+# A turn whose reply can still change must not be summarized or extracted yet. One left waiting or cut
+# off by a crash is given its final record by _recover, which every reader of these turns runs first.
 _TURNS = """
 SELECT u.turn_seq, u.turn_id, u.content AS user_text, u.created_at,
        COALESCE(a.content, '') AS reply, COALESCE(a.actions, '[]') AS actions,
-       COALESCE(a.status IN ('completed', 'failed'), FALSE)
-           OR COALESCE(a.updated_at, u.created_at) < now() - make_interval(secs => %(settle)s) AS settled
+       COALESCE(a.status IN ('completed', 'failed'), FALSE) AS settled
 FROM messages u
 LEFT JOIN messages a ON a.turn_id = u.turn_id AND a.role = 'assistant'
 WHERE u.role = 'user'
@@ -95,17 +100,20 @@ class ConversationStore:
         settle_seconds: float = 1200,
         extract_idle_seconds: float | None = None,
     ):
-        """``extract_idle_seconds``: schedule memory extraction this long after the last activity
+        """``settle_seconds``: age at which a turn without a final reply cannot be running or be confirmed
+        any more. ``extract_idle_seconds``: schedule memory extraction this long after the last activity
         (None: do not schedule it)."""
         self._pool = pool
         self._limit = window_limit
         self._settle = settle_seconds
         self._idle = extract_idle_seconds
+        self._recovery = TurnRecovery(pool)
 
     # -- writing turns ----------------------------------------------------------------------------
 
     async def begin_turn(self, session_id: str, user_id: str, turn_id: str, text: str) -> StartedTurn:
         """Record the customer's message. Raises SessionOwnershipError for someone else's session."""
+        await self._recover(user_id, session_id)
         async with self._pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
                 """
@@ -172,6 +180,95 @@ class ConversationStore:
             )
             return await cur.fetchone() is not None
 
+    # -- turns cut off by a crash -----------------------------------------------------------------
+
+    async def _recover(
+        self, user_id: str | None = None, session_id: str | None = None, turn_id: str | None = None
+    ) -> None:
+        """Give turns that ended without a final reply a true record. Best effort: a turn that cannot
+        be recovered now stays open, and nothing is built on it."""
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT u.user_id, u.session_id, u.turn_id, a.status, a.actions,
+                           COALESCE(a.updated_at, u.created_at) < now() - make_interval(secs => %(settle)s)
+                               AS abandoned
+                    FROM messages u LEFT JOIN messages a ON a.turn_id = u.turn_id AND a.role = 'assistant'
+                    WHERE u.role = 'user' AND (a.status IS NULL OR a.status = 'awaiting_confirmation')
+                      AND (%(user)s::text IS NULL OR u.user_id = %(user)s)
+                      AND (%(session)s::text IS NULL OR u.session_id = %(session)s)
+                      AND (%(turn)s::text IS NULL OR u.turn_id = %(turn)s)
+                    ORDER BY u.turn_seq) t
+                -- A turn without any reply row may simply be running; one that was paused is checked
+                -- at any age, because its confirmation may have been carried out.
+                WHERE status IS NOT NULL OR abandoned
+                """,
+                {"settle": self._settle, "user": user_id, "session": session_id, "turn": turn_id},
+            )
+            rows = await cur.fetchall()
+        for row in rows:
+            try:
+                await self._recover_turn(row)
+            except Exception:  # noqa: BLE001
+                log.warning("could not recover turn %s", row["turn_id"], exc_info=True)
+
+    async def _recover_turn(self, row: dict[str, Any]) -> None:
+        found = await self._recovery.outcome(row["user_id"], row["turn_id"], abandoned=row["abandoned"])
+        if found.status == "awaiting_confirmation":
+            return
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("SELECT 1 FROM conversations WHERE id = %s FOR UPDATE", (row["session_id"],))
+            cur = await conn.execute(
+                """
+                INSERT INTO messages AS m
+                    (session_id, user_id, turn_id, turn_seq, role, content, actions, status)
+                SELECT session_id, user_id, turn_id, turn_seq, 'assistant', COALESCE(%(reply)s, %(none)s),
+                       %(actions)s, %(status)s
+                FROM messages WHERE turn_id = %(turn)s AND role = 'user'
+                ON CONFLICT (turn_id, role) DO UPDATE SET
+                    content = COALESCE(%(reply)s, m.content), actions = EXCLUDED.actions,
+                    status = EXCLUDED.status, updated_at = now()
+                WHERE m.status = 'awaiting_confirmation'
+                """,
+                {
+                    "reply": found.reply and _clean(found.reply),
+                    "none": FAILED_REPLY,
+                    "actions": Json([_clean(a) for a in found.actions]),
+                    "status": found.status,
+                    "turn": row["turn_id"],
+                },
+            )
+            if cur.rowcount:
+                # Only the version: the customer did nothing, so the activity times stay.
+                await conn.execute(
+                    "UPDATE conversations SET version = version + 1 WHERE id = %s", (row["session_id"],)
+                )
+
+    async def applied(self, user_id: str, idempotency_key: str) -> bool:
+        return await self._recovery.applied(user_id, idempotency_key)
+
+    async def interrupted_change(self, user_id: str, turn_id: str) -> str | None:
+        """The stored reply of a turn that made its change but broke off before answering."""
+        await self._recover(user_id, turn_id=turn_id)
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT content, actions FROM messages WHERE turn_id = %s AND user_id = %s "
+                "AND role = 'assistant' AND status = 'failed'",
+                (turn_id, user_id),
+            )
+            row = await cur.fetchone()
+        return row["content"] if row and changes_made(row["actions"]) else None
+
+    async def mark_extracted(self, session_id: str, turn_id: str) -> None:
+        """Per-turn extraction has read this turn: idle extraction must not read it again."""
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                "UPDATE conversations c SET extracted_through = GREATEST(c.extracted_through, m.turn_seq) "
+                "FROM messages m WHERE c.id = %s AND m.turn_id = %s AND m.role = 'user'",
+                (session_id, turn_id),
+            )
+
     # -- the model's window -----------------------------------------------------------------------
 
     async def window(self, session_id: str, *, before: int | None = None) -> Window:
@@ -210,6 +307,7 @@ class ConversationStore:
     async def summary_state(self, session_id: str) -> tuple[str | None, int, list[Turn], int, int]:
         """(summary, covered_through, finished turns after it, number of turns after it, number of
         turns to wait for after a failure)."""
+        await self._recover(session_id=session_id)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT s.content, COALESCE(s.covered_through, 0) AS covered_through, "
@@ -222,7 +320,7 @@ class ConversationStore:
                 return None, 0, [], 0, 0
             cur = await conn.execute(
                 _TURNS + "AND u.session_id = %(session)s AND u.turn_seq > %(after)s ORDER BY u.turn_seq",
-                {"settle": self._settle, "session": session_id, "after": row["covered_through"]},
+                {"session": session_id, "after": row["covered_through"]},
             )
             rows = await cur.fetchall()
         return (
@@ -296,6 +394,7 @@ class ConversationStore:
         self, user_id: str, session_id: str, *, turns: int, before: int | None = None
     ) -> list[dict[str, Any]] | None:
         """The last ``turns`` turns before ``before``, oldest first. None if it is not theirs."""
+        await self._recover(user_id, session_id)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT 1 FROM conversations WHERE id = %s AND user_id = %s", (session_id, user_id)
@@ -339,35 +438,27 @@ class ConversationStore:
         self, session_id: str, *, after: int, through: int | None = None, limit: int | None = None
     ) -> list[Turn]:
         """Finished turns after ``after``, stopping at the first one that is still open."""
+        await self._recover(session_id=session_id)
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 _TURNS + "AND u.session_id = %(session)s AND u.turn_seq > %(after)s "
                 "AND (%(through)s::bigint IS NULL OR u.turn_seq <= %(through)s) "
                 "ORDER BY u.turn_seq LIMIT %(limit)s",
-                {
-                    "settle": self._settle,
-                    "session": session_id,
-                    "after": after,
-                    "through": through,
-                    "limit": limit,
-                },
+                {"session": session_id, "after": after, "through": through, "limit": limit},
             )
             return _settled_prefix(await cur.fetchall())
 
-    async def turns_on(self, conn: AsyncConnection, user_id: str, day: dt.date) -> list[Turn] | None:
+    async def turns_on(self, user_id: str, day: dt.date) -> list[Turn] | None:
         """The customer's turns on a UTC day (after a memory reset). None while one is still open."""
+        await self._recover(user_id)
         start = dt.datetime.combine(day, dt.time(), dt.UTC)
-        cur = await conn.execute(
-            _TURNS + "AND u.user_id = %(user)s AND u.created_at >= %(start)s AND u.created_at < %(end)s "
-            "AND u.created_at > COALESCE((SELECT cleared_at FROM customer_profiles p "
-            "WHERE p.user_id = %(user)s), '-infinity') ORDER BY u.turn_seq",
-            {
-                "settle": self._settle,
-                "user": user_id,
-                "start": start,
-                "end": start + dt.timedelta(days=1),
-            },
-        )
-        rows = await cur.fetchall()
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                _TURNS + "AND u.user_id = %(user)s AND u.created_at >= %(start)s AND u.created_at < %(end)s "
+                "AND u.created_at > COALESCE((SELECT cleared_at FROM customer_profiles p "
+                "WHERE p.user_id = %(user)s), '-infinity') ORDER BY u.turn_seq",
+                {"user": user_id, "start": start, "end": start + dt.timedelta(days=1)},
+            )
+            rows = await cur.fetchall()
         turns = _settled_prefix(rows)
         return turns if len(turns) == len(rows) else None

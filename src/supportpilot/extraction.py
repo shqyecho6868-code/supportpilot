@@ -22,6 +22,7 @@ transaction: a mem0 call that outlives its lease could still be repeated.
 
 import asyncio
 import datetime as dt
+import itertools
 import logging
 import uuid
 from dataclasses import dataclass
@@ -184,6 +185,9 @@ class IdleExtractor:
         if not turns:
             await self._nothing_finished(claim)
             return
+        # One day at a time: memories carry the day they were said, and the newer date wins.
+        day = turns[0].created_at.astimezone(dt.UTC).date()
+        turns = list(itertools.takewhile(lambda t: t.created_at.astimezone(dt.UTC).date() == day, turns))
         through = turns[-1].seq
         batch_id = f"{claim.session_id}:{through}"
         if claim.through is None:
@@ -199,7 +203,13 @@ class IdleExtractor:
         if kept and (self._gate == "all" or any(worth_remembering(t.user_text, t.actions) for t in kept)):
             try:
                 await self._long_term.remember(
-                    claim.user_id, exchange(kept), {"session_id": claim.session_id, "batch_id": batch_id}
+                    claim.user_id,
+                    exchange(kept),
+                    {
+                        "session_id": claim.session_id,
+                        "batch_id": batch_id,
+                        "created_at": kept[-1].created_at.astimezone(dt.UTC).isoformat(),
+                    },
                 )
             except Exception as exc:
                 if not (_unusable(exc) and len(turns) == 1 and claim.unusable + 1 >= MAX_UNUSABLE):
