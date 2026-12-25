@@ -499,8 +499,9 @@ class Executor:
                 "AND created_at < now() - make_interval(secs => %s) LIMIT 20",
                 (self._config.lease_seconds,),
             )
-            for action in await cur.fetchall():
-                await self._with_ticket(action)
+            actions = await cur.fetchall()
+        for action in actions:
+            await self._with_ticket(action)
 
     # -- what the agent is told -----------------------------------------------------------------------
 

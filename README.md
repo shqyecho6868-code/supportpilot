@@ -3,8 +3,9 @@
 [![CI](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml)
 
 **An AI support agent that takes routine tickets off an e-commerce support team: it looks up
-orders, changes shipping addresses and answers policy questions with citations, and every address
-change waits for the customer's explicit confirmation.**
+orders, changes shipping addresses, refunds lost packages and answers policy questions with citations.
+Every address change and refund waits for the customer's explicit confirmation, and a refund is made at
+most once, whatever times out or crashes.**
 
 Built on Claude, LangGraph and the Model Context Protocol, with a measured retrieval pipeline,
 an evaluation suite that gates every pull request, and Langfuse tracing of every turn.
@@ -101,14 +102,19 @@ flowchart LR
     client["Customer client"] -->|"POST /chat (SSE)"| api["FastAPI"]
     api --> screen["Injection guard + long-term memory recall"]
     subgraph graph["LangGraph, checkpointed in Postgres"]
-        screen --> agent["Support agent (Claude): orders, address changes, policy search, tickets"]
-        agent -->|update_address| confirm[["Human confirmation: interrupt, then POST /confirm"]]
+        screen --> agent["Support agent (Claude): 8 tools for orders, tracking, refunds, policies, tickets"]
+        agent -->|"a change"| propose["Policy: allow, ask, refuse or hand to a human"]
+        propose --> confirm[["Human confirmation: interrupt, then POST /confirm"]]
         confirm --> agent
     end
-    agent --> gateway["ToolGateway: injects user id and idempotency key, scans results for prompt injection"]
-    confirm --> gateway
-    gateway -->|MCP| tools["MCP tools: get_order, list_my_orders, update_address, create_ticket, search_policy"]
+    agent -->|"reads"| gateway["ToolGateway: registered tools only, injects the user id, scans results for prompt injection"]
+    propose --> executor["Executor: state machine, one key per action, reconciliation"]
+    confirm --> executor
+    executor <--> actions[("Postgres: action_requests")]
+    executor --> gateway
+    gateway -->|MCP| tools["MCP tools of the store"]
     tools --> orders[("ParadeDB: orders, tickets")]
+    tools -->|"MCP over HTTP"| commerce["Payment provider and carrier (mock, own process and books)"]
     tools --> retrieval
     subgraph retrieval["Retrieval pipeline"]
         direction LR
@@ -130,10 +136,15 @@ flowchart LR
 - **Tools live behind MCP.** No tool takes a `user_id`: the gateway injects the signed-in customer
   into the MCP request `_meta`, and every order query is scoped by it (`search_policy` also
   requires the identity, but policy text is the same for every customer).
-- **Address changes need a human.** `update_address` pauses the graph with `interrupt()`; the
-  change runs only after `POST /confirm` approves it, with an idempotency key owned by the
-  orchestrator. The paused state is checkpointed, so it survives a restart. `create_ticket` opens a
-  ticket directly, without confirmation or an idempotency key.
+- **Address changes and refunds need the customer's yes.** The graph pauses with `interrupt()`; the
+  change runs only after `POST /confirm` approves it. The paused state is checkpointed, so it survives a
+  restart.
+- **Changes go through one executor** ([docs/actions.md](docs/actions.md)). Every change is a row with a
+  state machine that the database enforces. "Executing" is committed before the request leaves; a request
+  without an answer is "unknown", not "failed", and is looked up with the same idempotency key until it is
+  settled or a human takes over. Pure functions decide what is allowed (lost package, $100 per refund,
+  $200 per customer in 30 days); the model never supplies an amount or a date.
+- **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
   `[Document § Section]`. Details: [docs/retrieval.md](docs/retrieval.md).
@@ -300,7 +311,7 @@ mocked: the `X-User-Id` header is the signed-in customer.
 ### Development
 
 ```bash
-docker compose up -d --wait postgres redis    # databases only
+docker compose up -d --wait postgres redis commerce    # databases and mock providers only
 uv sync
 uv run python scripts/ingest_kb.py            # index the policies (chunk contexts cached in kb/contexts.json)
 uv run supportpilot                           # API on :8000
@@ -308,7 +319,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 280 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 374 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -319,7 +330,10 @@ src/supportpilot/
   api/          FastAPI app: POST /chat (SSE), POST /confirm, GET /health
   graph/        LangGraph state, nodes and prompts (single agent, or router + specialists)
   mcp_server/   MCP tools; the customer's identity comes from the request _meta, never from arguments
-  tools.py      ToolGateway: the only place tools run; injects identity and idempotency keys
+  tools.py      ToolGateway and tool registry: the only place tools run; injects identity
+  executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
+  remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
+  limits.py     messages per customer, one turn at a time per conversation
   llm/          AnthropicLLM (retries, timeout, fallback), RuleBasedLLM (offline test double), usage metering
   kb/           policy chunking, Contextual Retrieval, embeddings, hybrid Retriever
   guard.py      prompt-injection scan of messages, tool results and memories
@@ -341,11 +355,12 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/chat` | `{message, session_id?}` -> Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
+| POST | `/chat` | `{message, session_id?}`; 429 over 10 messages a minute, 409 while the last one is being answered. Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
 | POST | `/confirm` | `{thread_id, decision: approve \| reject}` resumes a paused turn; 410 after `CONFIRMATION_TTL_SECONDS` |
 | GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
 | GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
 | GET | `/sessions/search?q=` | full-text search over their own messages |
+| GET | `/actions` | what was changed for the customer, or refused, and the state of it |
 | GET, DELETE | `/memory` | show, or delete, everything remembered about the customer; conversations are kept |
 | GET | `/health` | Postgres and Redis status |
 

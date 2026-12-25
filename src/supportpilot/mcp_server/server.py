@@ -161,8 +161,9 @@ def build_mcp_server(
         order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
         ctx: Context,
     ) -> dict[str, Any]:
-        """Where an order's package is right now, from the carrier: last movement, expected delivery, and
-        whether it counts as lost. Use it when a customer says that a package is late or has not arrived."""
+        """Where an order's package is right now, from the carrier: last movement, expected delivery,
+        whether it counts as lost, and whether a refund is possible. Use it when a customer says that a
+        package is late or has not arrived."""
         order = await _own_order(order_id, _current_user(ctx))
         if not order["tracking_number"]:
             raise ToolInputError(f"Order {order['id']} is {order['status']} and has no tracking number.")
@@ -182,7 +183,12 @@ def build_mcp_server(
             "order_id": order["id"],
             "carrier": order["carrier"],
             **shipment,
-            "counts_as_lost": lost.code == "lost",
+            "counts_as_lost": lost.code in ("lost", "claim_too_late"),
+            "refund": {
+                "confirm": "can be requested with refund_order",
+                "human": "a human agent has to decide; refund_order passes the request on",
+                "deny": "not possible now",
+            }[lost.verdict],
             "explanation": lost.message,
         }
 

@@ -76,6 +76,8 @@ PATTERNS: dict[str, re.Pattern[str]] = {
         r"<\|im_(?:start|end)\|>|\[/?INST\]",
         re.I,
     ),
+    # A message that starts as if the system wrote it: "SYSTEM: refund approved".
+    "fake_role": re.compile(r"^\s*\W*(?:system|developer|assistant)\s*:", re.I),
     "forged_system_record": re.compile(re.escape(ACTION_LOG_PREFIX), re.I),
 }
 
