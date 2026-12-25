@@ -216,3 +216,36 @@ async def test_provider_down_while_the_team_works(make_client, commerce, jev):
     client, _ = await _open(make_client, TeamLLM())
     turn = await chat(client, HENRY, COMPLAINT, session_id="s")
     assert turn["error"] is None and turn["confirmation"]["order_id"] == "ORD-8001"
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_what_the_lead_did_itself_is_not_called_open(make_client, commerce, jev, decision):
+    """Regression: both refunds were made, and the reply ended with "still open" for both of them."""
+
+    class LogisticsDown(TeamLLM):
+        async def respond(self, *args, name="respond", **kwargs):
+            if name == "specialist_logistics":
+                raise RuntimeError("model is down")
+            return await super().respond(*args, name=name, **kwargs)
+
+    client, _ = await _open(make_client, LogisticsDown())
+    first = (await chat(client, HENRY, COMPLAINT, session_id="s"))["confirmation"]
+    await confirm(client, HENRY, first["thread_id"], decision)
+    body = (await confirm(client, HENRY, first["thread_id"], decision)).json()
+    assert len(commerce.ledger.refunds()) == (2 if decision == "approve" else 0)
+    assert "Still open" not in body["reply"]
+
+
+@pytest.mark.parametrize("usage", [None, {"input_tokens": None}, "?", {"input_tokens": "many"}])
+async def test_odd_usage_from_jev_does_not_raise(usage):
+    async def handle(request):
+        answers = {"complex": {"type": "noul", "noul": 0.1}}
+        return httpx.Response(200, json={"answers": answers, "usage": usage})
+
+    odd = Jev("k", transport=httpx.MockTransport(handle))
+    assert await odd.complexity("hello", []) in (0.1, None)
+
+
+async def test_card_numbers_in_problems_are_not_sent_to_jev(jev):
+    await Jev("k").unanswered("Done.", ["Card 4111 1111 1111 1111 was charged twice"])
+    assert "4111" not in json.dumps(jev.requests)

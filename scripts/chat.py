@@ -61,7 +61,10 @@ def format_address(address) -> str:
     return ", ".join(p.strip() for p in parts if p and p.strip())
 
 
-def send_confirm(client: httpx.Client, user: str, thread_id: str, action_id: str, decision: str) -> None:
+def send_confirm(
+    client: httpx.Client, user: str, thread_id: str, action_id: str, decision: str
+) -> dict | None:
+    """Answer a confirmation request. Returns the next one if the same turn asks for another."""
     resp = client.post(
         "/confirm",
         json={"thread_id": thread_id, "action_id": action_id, "decision": decision},
@@ -70,9 +73,28 @@ def send_confirm(client: httpx.Client, user: str, thread_id: str, action_id: str
     if resp.status_code != 200:
         detail = resp.json().get("detail")
         print(f"[HTTP {resp.status_code}] {detail['message'] if isinstance(detail, dict) else detail}")
-        return
+        return None
     body = resp.json()
+    if body.get("confirmation"):
+        return {**body["confirmation"], "thread_id": thread_id}
     print(body.get("reply") or json.dumps(body, indent=2))
+    return None
+
+
+def ask_to_confirm(client: httpx.Client, user: str, confirmation: dict | None) -> None:
+    while confirmation:
+        print(f"\n[confirmation required] {confirmation['message']}")
+        for label in ("current_address", "new_address", "amount", "refund_to", "reason"):
+            if label in confirmation:
+                print(f"  {label.replace('_', ' ')}: {format_address(confirmation[label])}")
+        print(f"  expires: {confirmation.get('expires_at')}")
+        ids = confirmation["thread_id"], confirmation["action_id"]
+        choice = input("approve / reject / skip? ").strip().lower()
+        if choice not in ("approve", "reject"):
+            print(f"Left pending. Later: /confirm {' '.join(ids)} approve")
+            return
+        print("bot> ", end="")
+        confirmation = send_confirm(client, user, *ids, choice)
 
 
 def show(client: httpx.Client, user: str, command: str, arg: str, session: str) -> None:
@@ -142,26 +164,11 @@ def main() -> None:
                 if len(parts) != 4:
                     print("usage: /confirm <thread_id> <action_id> approve|reject")
                     continue
-                send_confirm(client, args.user, *parts[1:])
+                ask_to_confirm(client, args.user, send_confirm(client, args.user, *parts[1:]))
                 continue
 
             print("bot> ", end="", flush=True)
-            confirmation = stream_chat(client, args.user, session, message)
-            if confirmation:
-                print(f"\n[confirmation required] {confirmation['message']}")
-                for label in ("current_address", "new_address", "amount", "refund_to", "reason"):
-                    if label in confirmation:
-                        print(f"  {label.replace('_', ' ')}: {format_address(confirmation[label])}")
-                print(f"  expires: {confirmation.get('expires_at')}")
-                print(f"  thread:  {confirmation['thread_id']}")
-                choice = input("approve / reject / skip? ").strip().lower()
-                if choice in ("approve", "reject"):
-                    print("bot> ", end="")
-                    ids = confirmation["thread_id"], confirmation["action_id"]
-                    send_confirm(client, args.user, *ids, choice)
-                else:
-                    ids = f"{confirmation['thread_id']} {confirmation['action_id']}"
-                    print(f"Left pending. Later: /confirm {ids} approve")
+            ask_to_confirm(client, args.user, stream_chat(client, args.user, session, message))
 
 
 if __name__ == "__main__":

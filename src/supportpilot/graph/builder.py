@@ -348,7 +348,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         """Nothing the customer raised may be left out silently: checked by code and by Jev, not by the
         agent that wrote the reply."""
         reply = state["reply"] or ""
-        missing = not_checked(state["problems"], state["reports"])
+        missing = not_checked(state["problems"], state["reports"], action_log(state.get("messages") or []))
         if deps.jev is not None:
             for problem in await deps.jev.unanswered(reply, [p["problem"] for p in state["problems"]]):
                 if problem not in missing:

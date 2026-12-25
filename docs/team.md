@@ -75,5 +75,7 @@ An earlier version was worse: the lead looked everything up again. It is now tol
 
 * The complaints are made up by the author of the system, and there are only two long ones.
 * A specialist that fails is not tried again within the turn.
+* While a second change waits for the customer's answer, the reply of the turn, and with it the news that the
+  first one was made, is still to come. `GET /actions` shows it at once.
 * The team keeps no state between turns: a follow-up question goes to the single agent, which sees the
   answer in the conversation.

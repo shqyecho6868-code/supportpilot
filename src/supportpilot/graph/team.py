@@ -12,6 +12,7 @@ One specialist failing does not stop the others; what it was to find out is repo
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +24,7 @@ from supportpilot.tools import CONFIRMATION_REQUIRED, ToolGateway
 log = logging.getLogger(__name__)
 
 MAX_PROBLEMS = 15
+_ORDER = re.compile(r"\bORD-\d+\b")
 
 _COMMON = """\
 You are a specialist in the support team of Larkspur Supply, an online store. The lead agent gives you
@@ -210,7 +212,18 @@ def render_reports(problems: list[dict[str, str]], reports: list[dict[str, Any]]
     )
 
 
-def not_checked(problems: list[dict[str, str]], reports: list[dict[str, Any]]) -> list[str]:
-    """The problems whose specialist failed; stated by code, so it does not depend on the lead."""
+def not_checked(
+    problems: list[dict[str, str]], reports: list[dict[str, Any]], actions: list[str]
+) -> list[str]:
+    """The problems whose specialist failed; stated by code, so it does not depend on the lead.
+
+    Not those about an order for which the lead has done something in this turn (``actions``): it looked
+    into them itself, and "still open" would be wrong after a refund or with a ticket."""
     failed = {n for r in reports if r["failed"] for n in r["problems"]}
-    return [p["problem"] for i, p in enumerate(problems, 1) if i in failed]
+    changes = [a for a in actions if a.startswith(("refund_order(", "create_ticket(", "update_address("))]
+    handled = set(_ORDER.findall(" ".join(changes).upper()))
+    return [
+        p["problem"]
+        for i, p in enumerate(problems, 1)
+        if i in failed and not set(_ORDER.findall(p["problem"].upper())) & handled
+    ]

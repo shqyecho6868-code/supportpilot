@@ -55,10 +55,8 @@ class Jev:
 
     async def unanswered(self, reply: str, problems: list[str]) -> list[str]:
         """The problems the reply says nothing about. Empty if Jev did not answer."""
-        questions = {
-            str(i): f"Does the reply say what was found or what happens next about this problem: {p}"
-            for i, p in enumerate(problems)
-        }
+        ask = "Does the reply say what was found or what happens next about this problem: "
+        questions = {str(i): ask + redact_secrets(p) for i, p in enumerate(problems)}
         answers = await self._ask("coverage", {"reply": redact_secrets(reply)}, questions)
         return [p for i, p in enumerate(problems) if answers.get(str(i), 1.0) < 0.3]
 
@@ -74,11 +72,12 @@ class Jev:
                 async with asyncio.timeout(self._total):
                     data = await self._post(body)
                 answers = {k: float(a["noul"]) for k, a in data["answers"].items()}
+                tokens = int((data.get("usage") or {}).get("input_tokens") or 0)
             except Exception as exc:  # noqa: BLE001
                 log.warning("Jev did not answer %s: %s", name, type(exc).__name__)
                 obs.update(level="WARNING", metadata={"error": type(exc).__name__})
                 return {}
-            record(CallUsage(self._model, input_tokens=data.get("usage", {}).get("input_tokens", 0)))
+            record(CallUsage(self._model, input_tokens=tokens))
             obs.update(output=answers)
             return answers
 
