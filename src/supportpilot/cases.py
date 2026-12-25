@@ -27,6 +27,7 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from supportpilot.db import as_customer
 from supportpilot.executor import Executor
 from supportpilot.guard import storable, withhold_flagged
 from supportpilot.llm import LLMClient
@@ -81,6 +82,7 @@ class CaseStore:
         """What the chat agent has to know: the cases that are open or ended lately, and what each customer
         was told last. The customer's message may be the answer to that."""
         rows = await self._all(
+            user_id,
             "SELECT c.id, c.order_id, c.status, c.waiting_for, (SELECT text FROM notifications n "
             "WHERE n.case_id = c.id ORDER BY n.id DESC LIMIT 1) AS told, "
             "(SELECT string_agg(i->>'name', ', ') FROM orders o, jsonb_array_elements(o.items) i "
@@ -102,6 +104,7 @@ class CaseStore:
 
     async def of_customer(self, user_id: str) -> list[Case]:
         return await self._all(
+            user_id,
             "SELECT id, order_id, status, waiting_for, ticket_id, created_at, closed_at FROM cases "
             "WHERE user_id = %s ORDER BY created_at DESC",
             user_id,
@@ -109,6 +112,7 @@ class CaseStore:
 
     async def timeline(self, user_id: str, case_id: str) -> list[dict[str, Any]] | None:
         rows = await self._all(
+            user_id,
             "SELECT e.created_at AS at, e.source, e.text FROM case_events e JOIN cases c ON c.id = e.case_id "
             "WHERE c.user_id = %s AND c.id = %s ORDER BY e.id",
             user_id,
@@ -119,6 +123,7 @@ class CaseStore:
     async def notifications(self, user_id: str, *, after: int = 0) -> list[dict[str, Any]]:
         """Unread messages."""
         return await self._all(
+            user_id,
             "SELECT id, case_id, text, action_id, created_at FROM notifications "
             "WHERE user_id = %s AND id > %s AND read_at IS NULL ORDER BY id",
             user_id,
@@ -126,7 +131,7 @@ class CaseStore:
         )
 
     async def mark_read(self, user_id: str, through: int) -> None:
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             await conn.execute(
                 "UPDATE notifications SET read_at = now() "
                 "WHERE user_id = %s AND id <= %s AND read_at IS NULL",
@@ -150,9 +155,8 @@ class CaseStore:
 
     async def owns_action(self, user_id: str, action_id: str) -> bool:
         """Whether a case of this customer asked this question; one asked in a chat is answered there."""
-        return bool(
-            await self._all("SELECT 1 FROM cases WHERE user_id = %s AND action_id = %s", user_id, action_id)
-        )
+        query = "SELECT 1 FROM cases WHERE user_id = %s AND action_id = %s"
+        return bool(await self._all(user_id, query, user_id, action_id))
 
     async def wake_for_action(self, action_id: str) -> None:
         async with self._pool.connection() as conn:
@@ -160,8 +164,8 @@ class CaseStore:
                 "UPDATE cases SET wake_at = now() WHERE action_id = %s AND status = 'open'", (action_id,)
             )
 
-    async def _all(self, query: str, *params: Any) -> list[dict[str, Any]]:
-        async with self._pool.connection() as conn:
+    async def _all(self, user_id: str, query: str, *params: Any) -> list[dict[str, Any]]:
+        async with as_customer(self._pool, user_id) as conn:
             return await (await conn.execute(query, params)).fetchall()
 
 

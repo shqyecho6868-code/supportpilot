@@ -4,7 +4,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from supportpilot.actions import AWAITING, NEVER_CONFIRMED
-from tests.conftest import ALICE, chat, fetch_order, query, stored_messages
+from tests.conftest import ALICE, bearer, chat, fetch_order, query, stored_messages
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 MOVED = "update_address(ORD-1001 -> 500 Market St, San Francisco, CA, 94105, US)"
@@ -25,7 +25,7 @@ async def _paused_by_the_old_version(make_client):
 
 
 async def _history(client):
-    return (await client.get("/sessions/s/messages", headers={"X-User-Id": ALICE})).json()["messages"][1]
+    return (await client.get("/sessions/s/messages", headers=bearer(ALICE))).json()["messages"][1]
 
 
 async def _applied():

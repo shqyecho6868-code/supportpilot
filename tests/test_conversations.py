@@ -14,6 +14,7 @@ from tests.conftest import (
     ALICE,
     BOB,
     TEST_REDIS_URL,
+    bearer,
     chat,
     confirm,
     fetch_order,
@@ -47,7 +48,7 @@ async def _flush_redis():
 
 
 def _get(client, user, path, **params):
-    return client.get(path, params=params, headers={"X-User-Id": user})
+    return client.get(path, params=params, headers=bearer(user))
 
 
 # --- Nothing is lost -----------------------------------------------------------------------------
@@ -138,9 +139,7 @@ async def test_conversation_continues_after_redis_is_flushed(make_client):
 async def test_session_cannot_be_taken_over_after_redis_is_flushed(client):
     await chat(client, ALICE, "List my orders", session_id="s-own")
     await _flush_redis()
-    resp = await client.post(
-        "/chat", json={"message": "hi", "session_id": "s-own"}, headers={"X-User-Id": BOB}
-    )
+    resp = await client.post("/chat", json={"message": "hi", "session_id": "s-own"}, headers=bearer(BOB))
     assert resp.status_code == 403
     assert len(await stored_messages("s-own")) == 2
 

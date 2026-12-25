@@ -23,6 +23,7 @@ from pathlib import Path
 import httpx
 from langfuse import Langfuse
 
+from supportpilot.client import DemoLogin
 from supportpilot.config import get_settings
 from supportpilot.evals.cases import RESULTS_DIR, load_cases
 
@@ -32,7 +33,7 @@ def send(url: str) -> int:
     with httpx.Client(base_url=url, timeout=180) as client:
         for case in cases:
             body = {"message": case.message, "session_id": f"stats-{uuid.uuid4().hex[:8]}"}
-            with client.stream("POST", "/chat", json=body, headers={"X-User-Id": case.user_id}) as resp:
+            with client.stream("POST", "/chat", json=body, auth=DemoLogin(case.user_id)) as resp:
                 for _ in resp.iter_lines():
                     pass
             print(f"  sent {case.id}", flush=True)

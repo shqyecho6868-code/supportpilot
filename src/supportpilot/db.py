@@ -1,5 +1,7 @@
 """Postgres connection helpers."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psycopg
@@ -14,6 +16,7 @@ DROP SEQUENCE IF EXISTS case_seq;
 DROP TABLE IF EXISTS action_events, action_requests CASCADE;
 DROP TABLE IF EXISTS customer_facts, customer_profiles, daily_notes, conversation_summaries, messages,
     conversations CASCADE;
+DROP TABLE IF EXISTS ticket_replies, staff CASCADE;
 DROP TABLE IF EXISTS tickets, idempotency_keys, order_events, orders, customers CASCADE;
 DROP SEQUENCE IF EXISTS ticket_seq;
 """
@@ -30,8 +33,21 @@ def create_pool(conninfo: str, *, min_size: int = 1, max_size: int = 10) -> Asyn
     )
 
 
+@asynccontextmanager
+async def as_customer(pool: AsyncConnectionPool, user_id: str) -> AsyncIterator[psycopg.AsyncConnection]:
+    """A transaction in which only this customer's rows exist (row-level security, db/init/08_access.sql).
+
+    Queries still name the customer themselves; this is what holds when one of them forgets to."""
+    async with pool.connection() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('role', 'supportpilot_customer', true)",
+            (user_id,),
+        )
+        yield conn
+
+
 # Tables the API creates itself, so an existing data volume gets them too. Safe to run again.
-_AT_STARTUP = ("05_conversations.sql", "06_actions.sql", "07_cases.sql")
+_AT_STARTUP = ("05_conversations.sql", "06_actions.sql", "07_cases.sql", "08_access.sql")
 
 
 async def ensure_schema(pool: AsyncConnectionPool) -> None:

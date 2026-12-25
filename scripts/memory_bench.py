@@ -37,6 +37,7 @@ from typing import Any
 import httpx
 import psycopg
 
+from supportpilot.client import DemoLogin
 from supportpilot.config import get_settings
 from supportpilot.db import reset_database
 from supportpilot.evals.cases import EVALS_DIR, RESULTS_DIR, load_cases
@@ -124,7 +125,7 @@ async def turn(client: httpx.AsyncClient, user_id: str, session_id: str, message
     started = time.monotonic()
     result: dict[str, Any] = {"message": message}
     async with client.stream(
-        "POST", "/chat", json={"message": message, "session_id": session_id}, headers={"X-User-Id": user_id}
+        "POST", "/chat", json={"message": message, "session_id": session_id}, auth=DemoLogin(user_id)
     ) as resp:
         event = None
         async for line in resp.aiter_lines():
@@ -139,7 +140,7 @@ async def turn(client: httpx.AsyncClient, user_id: str, session_id: str, message
         r = await client.post(
             "/confirm",
             json={"thread_id": conf["thread_id"], "action_id": conf["action_id"], "decision": "approve"},
-            headers={"X-User-Id": user_id},
+            auth=DemoLogin(user_id),
         )
         result["seconds"] += time.monotonic() - confirmed
         result["final"] = {"reply": r.json().get("reply")}

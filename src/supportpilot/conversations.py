@@ -24,6 +24,7 @@ from psycopg.types.json import Json
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.actions import FAILED_REPLY, being_checked, changes_made, resolve_lines
+from supportpilot.db import as_customer
 from supportpilot.recovery import Outcome, TurnRecovery
 
 log = logging.getLogger(__name__)
@@ -454,7 +455,7 @@ class ConversationStore:
     ) -> list[dict[str, Any]]:
         """The customer's conversations, most recent first."""
         at, sid = before or (None, None)
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             cur = await conn.execute(
                 """
                 SELECT c.id AS session_id, c.created_at, c.last_active_at,
@@ -475,7 +476,7 @@ class ConversationStore:
     ) -> list[dict[str, Any]] | None:
         """The last ``turns`` turns before ``before``, oldest first. None if it is not theirs."""
         await self._recover(user_id, session_id)
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT 1 FROM conversations WHERE id = %s AND user_id = %s", (session_id, user_id)
             )
@@ -495,11 +496,22 @@ class ConversationStore:
             )
             return await cur.fetchall()
 
+    async def turn(self, user_id: str, turn_id: str) -> dict[str, Any] | None:
+        """One turn of this customer: its conversation, and the reply and its status if there is one."""
+        async with as_customer(self._pool, user_id) as conn:
+            cur = await conn.execute(
+                "SELECT u.session_id, a.content AS reply, a.status FROM messages u "
+                "LEFT JOIN messages a ON a.turn_id = u.turn_id AND a.role = 'assistant' "
+                "WHERE u.turn_id = %s AND u.role = 'user' AND u.user_id = %s",
+                (turn_id, user_id),
+            )
+            return await cur.fetchone()
+
     async def search(
         self, user_id: str, query: str, *, limit: int, before: int | None = None
     ) -> list[dict[str, Any]]:
         """Full-text search over the customer's own messages, newest first."""
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             cur = await conn.execute(
                 """
                 SELECT id, session_id, turn_seq, role, content, created_at FROM messages

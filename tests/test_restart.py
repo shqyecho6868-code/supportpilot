@@ -19,7 +19,15 @@ import httpx
 import pytest
 from redis.asyncio import Redis
 
-from tests.conftest import ALICE, TEST_DATABASE_URL, TEST_REDIS_URL, fetch_order, parse_sse
+from tests.conftest import (
+    ALICE,
+    JWT_SECRET,
+    TEST_DATABASE_URL,
+    TEST_REDIS_URL,
+    bearer,
+    fetch_order,
+    parse_sse,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CHANGE = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
@@ -47,6 +55,7 @@ class Server:
             "REDIS_URL": TEST_REDIS_URL,
             "LLM_PROVIDER": self.llm_provider,
             "LANGFUSE_ENABLED": "false",
+            "JWT_SECRET": JWT_SECRET,
             "LONG_TERM_MEMORY": "false",
             **self.env,
         }
@@ -95,7 +104,7 @@ async def test_pending_confirmation_survives_restart(server):
 
     server.start()
     first_pid = server.proc.pid
-    resp = await _post(server, "/chat", json={"message": CHANGE}, headers={"X-User-Id": ALICE}, timeout=30)
+    resp = await _post(server, "/chat", json={"message": CHANGE}, headers=bearer(ALICE), timeout=30)
     events = dict(parse_sse(resp.text))
     question = events["confirmation_required"]
     answer = {"thread_id": question["thread_id"], "action_id": question["action_id"], "decision": "approve"}
@@ -111,7 +120,7 @@ async def test_pending_confirmation_survives_restart(server):
         server,
         "/confirm",
         json=answer,
-        headers={"X-User-Id": ALICE},
+        headers=bearer(ALICE),
         timeout=30,
     )
     assert resp.status_code == 200, resp.text
@@ -127,7 +136,7 @@ async def test_pending_confirmation_survives_restart(server):
         server,
         "/confirm",
         json=answer,
-        headers={"X-User-Id": ALICE},
+        headers=bearer(ALICE),
         timeout=30,
     )
     assert resp.status_code == 409
@@ -136,7 +145,7 @@ async def test_pending_confirmation_survives_restart(server):
 
 async def test_change_made_just_before_a_crash_is_not_reported_as_undone(server):
     """Regression: the history went on saying "it has NOT been applied", and so did the memory."""
-    alice = {"X-User-Id": ALICE}
+    alice = bearer(ALICE)
     server.app = "tests.hanging_app:create_app"
     server.start()
     body = {"message": CHANGE, "session_id": "s-crash"}
@@ -190,7 +199,7 @@ def commerce_process(tmp_path) -> Iterator[str]:
 async def test_refund_survives_kill_9(server, commerce_process, moment):
     """The provider made the refund, its answer was lost, our process was killed: still one refund, and the
     customer is told the truth before and after."""
-    frank = {"X-User-Id": "cust_006"}
+    frank = bearer("cust_006")
     timeout = "20" if moment.startswith("while") else "1"
     server.env = {
         "COMMERCE_URL": commerce_process,

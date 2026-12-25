@@ -6,7 +6,7 @@ The same scenarios against real Claude live in tests/test_live_claude.py.
 
 import psycopg
 
-from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, chat, confirm, fetch_order, stored_messages
+from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, bearer, chat, confirm, fetch_order, stored_messages
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 NEW_1001 = {
@@ -244,14 +244,16 @@ async def test_unconfirmed_turn_is_in_memory_for_the_next_turn(client):
 async def test_session_cannot_be_hijacked_by_another_user(client):
     await chat(client, ALICE, "List my orders", session_id="s-owned")
     resp = await client.post(
-        "/chat", json={"message": "List my orders", "session_id": "s-owned"}, headers={"X-User-Id": BOB}
+        "/chat", json={"message": "List my orders", "session_id": "s-owned"}, headers=bearer(BOB)
     )
     assert resp.status_code == 403
 
 
 async def test_chat_requires_known_user(client):
     assert (await client.post("/chat", json={"message": "hi"})).status_code == 401
-    resp = await client.post("/chat", json={"message": "hi"}, headers={"X-User-Id": "cust_999"})
+    assert (await client.post("/auth/login", json={"user_id": "cust_999"})).status_code == 401
+    # The header that used to be believed.
+    resp = await client.post("/chat", json={"message": "hi"}, headers={"X-User-Id": ALICE})
     assert resp.status_code == 401
 
 

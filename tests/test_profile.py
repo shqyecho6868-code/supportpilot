@@ -7,7 +7,7 @@ import pytest
 from supportpilot.conversations import ConversationStore
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.profile import CustomerProfiles, DailyJob, checked_facts
-from tests.conftest import ALICE, BOB, chat, query
+from tests.conftest import ALICE, BOB, bearer, chat, query
 from tests.test_conversations import SpyLLM
 from tests.test_long_term_memory import FakeLongTermMemory
 
@@ -232,14 +232,14 @@ async def test_customer_sees_and_deletes_only_their_own_memory(make_client):
     await _job(pool).run()
 
     async def shown(user):
-        return (await client.get("/memory", headers={"X-User-Id": user})).json()
+        return (await client.get("/memory", headers=bearer(user))).json()
 
     alice = await shown(ALICE)
     assert alice["facts"][0]["value"] == "9 Elm St, Boston" and alice["profile"]
     assert alice["daily_notes"] and alice["memories"][0]["text"] == "Has a dog"
     assert "Pine Rd" not in str(alice) and "cat" not in str(alice)
 
-    assert (await client.delete("/memory", headers={"X-User-Id": ALICE})).status_code == 204
+    assert (await client.delete("/memory", headers=bearer(ALICE))).status_code == 204
     empty = {"profile": "", "facts": [], "daily_notes": [], "memories": []}
     assert await shown(ALICE) == empty
     assert (await shown(BOB))["facts"][0]["value"] == "1 Pine Rd, Austin"
@@ -249,7 +249,7 @@ async def test_customer_sees_and_deletes_only_their_own_memory(make_client):
         pass
     assert await shown(ALICE) == empty
     assert not any(user == ALICE for user, _, _ in memory.remembered)
-    page = await client.get(f"/sessions/{ALICE}-1/messages", headers={"X-User-Id": ALICE})
+    page = await client.get(f"/sessions/{ALICE}-1/messages", headers=bearer(ALICE))
     assert len(page.json()["messages"]) == 2
 
 

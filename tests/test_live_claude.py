@@ -10,7 +10,16 @@ import pytest
 
 from supportpilot.api.app import create_app
 from supportpilot.config import Settings
-from tests.conftest import ALICE, TEST_DATABASE_URL, TEST_REDIS_URL, chat, confirm, fetch_order, parse_sse
+from tests.conftest import (
+    ALICE,
+    TEST_DATABASE_URL,
+    TEST_REDIS_URL,
+    bearer,
+    chat,
+    confirm,
+    fetch_order,
+    parse_sse,
+)
 from tests.test_restart import Server, _free_port, _post
 
 pytestmark = [
@@ -86,9 +95,7 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
     server = Server(_free_port(), llm_provider="anthropic")
     try:
         server.start()
-        resp = await _post(
-            server, "/chat", json={"message": CHANGE}, headers={"X-User-Id": ALICE}, timeout=120
-        )
+        resp = await _post(server, "/chat", json={"message": CHANGE}, headers=bearer(ALICE), timeout=120)
         events = dict(parse_sse(resp.text))
         assert "confirmation_required" in events, resp.text
         question = events["confirmation_required"]
@@ -100,7 +107,7 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
             server,
             "/confirm",
             json={**{k: question[k] for k in ("thread_id", "action_id")}, "decision": "approve"},
-            headers={"X-User-Id": ALICE},
+            headers=bearer(ALICE),
             timeout=120,
         )
         assert resp.status_code == 200, resp.text

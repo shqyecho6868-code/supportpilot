@@ -11,7 +11,7 @@ from supportpilot.conversations import ConversationStore
 from supportpilot.extraction import MAX_UNUSABLE, IdleExtractor
 from supportpilot.longterm import UnusableExtraction, check_extraction
 from supportpilot.profile import CustomerProfiles
-from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, chat, confirm, query
+from tests.conftest import ALICE, BOB, TEST_DATABASE_URL, bearer, chat, confirm, query
 from tests.test_long_term_memory import FakeLongTermMemory
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
@@ -409,7 +409,7 @@ async def test_per_turn_extraction_is_undone_by_a_deletion_too(make_client):
     memory = Slow({})
     client, app = await make_client(long_term=memory, long_term_memory_trigger="turn")
     await chat(client, ALICE, "hello, I live in Toronto", session_id="s")
-    await client.delete("/memory", headers={"X-User-Id": ALICE})
+    await client.delete("/memory", headers=bearer(ALICE))
     release.set()
     await app.state.ctx.background.drain()
     assert memory.remembered == []

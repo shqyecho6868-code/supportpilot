@@ -16,6 +16,7 @@ import pytest
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.auth import issue
 from supportpilot.commerce.servers import Commerce, in_process
 from supportpilot.config import Settings
 from supportpilot.db import create_pool, reset_database
@@ -31,6 +32,12 @@ TEST_DATABASE_URL = f"{PG_SERVER}/{TEST_DB}"
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
 
 ALICE, BOB = "cust_001", "cust_002"
+JWT_SECRET = "only-for-tests-0123456789-0123456789"
+
+
+def bearer(user_id: str, role: str = "customer") -> dict[str, str]:
+    """The headers of a signed-in user."""
+    return {"Authorization": f"Bearer {issue(JWT_SECRET, user_id, role, minutes=15)}"}
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -72,6 +79,7 @@ def settings() -> Settings:
         # single-agent graph is covered in tests/test_single_agent.py.
         agent_architecture="routed",
         rate_limit_per_minute=0,
+        jwt_secret=JWT_SECRET,
     )
 
 
@@ -173,7 +181,7 @@ async def chat(
 ) -> dict[str, Any]:
     """POST /chat and collapse the SSE stream into a summary dict."""
     resp = await client.post(
-        "/chat", json={"message": message, "session_id": session_id}, headers={"X-User-Id": user_id}
+        "/chat", json={"message": message, "session_id": session_id}, headers=bearer(user_id)
     )
     resp.raise_for_status()
     events = parse_sse(resp.text)
@@ -206,7 +214,7 @@ async def confirm(
     return await client.post(
         "/confirm",
         json={"thread_id": thread_id, "action_id": action_id, "decision": decision},
-        headers={"X-User-Id": user_id},
+        headers=bearer(user_id),
     )
 
 

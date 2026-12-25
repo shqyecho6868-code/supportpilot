@@ -8,7 +8,8 @@ orchestrator from the authenticated session -- never by the model. Every query
 is scoped by that id, so the model cannot read or modify another customer's
 orders even if it is prompt-injected into asking for them. Orders that exist
 but belong to someone else are reported exactly like orders that do not exist,
-so the tools cannot be used to probe for valid order numbers.
+so the tools cannot be used to probe for valid order numbers. Behind that, every query runs under
+row-level security (``db.as_customer``): one that forgot its WHERE would still find only this customer's rows.
 
 Tools that change something take an ``idempotency_key``: the id of the action in ``action_requests``
 (``executor.py``), so repeating a call changes nothing twice. ``refund_order`` goes further and refuses
@@ -27,6 +28,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 from pydantic import Field
 
+from supportpilot.db import as_customer
 from supportpilot.guard import redact_secrets
 from supportpilot.kb import Retriever
 from supportpilot.policy import Shipment, lost_package, money
@@ -120,7 +122,7 @@ def build_mcp_server(
     ) -> dict[str, Any]:
         """Look up one of the customer's orders: status, items, total, shipping address and tracking."""
         user_id = _current_user(ctx)
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT * FROM orders WHERE id = %s AND customer_id = %s",
                 (order_id.strip().upper(), user_id),
@@ -143,12 +145,12 @@ def build_mcp_server(
             sql += " AND status = %s"
             params.append(status)
         sql += " ORDER BY placed_at DESC"
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             rows = await (await conn.execute(sql, params)).fetchall()
         return {"orders": [_serialize_order(r) for r in rows]}
 
     async def _own_order(order_id: str, user_id: str) -> dict[str, Any]:
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT * FROM orders WHERE id = %s AND customer_id = %s", (order_id.strip().upper(), user_id)
             )
@@ -215,7 +217,7 @@ def build_mcp_server(
         Always use it before saying anything about the state of a refund."""
         user_id = _current_user(ctx)
         order = await _own_order(order_id, user_id)
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT status, terms, message, ticket_id, created_at, finished_at FROM action_requests "
                 "WHERE user_id = %s AND tool = 'refund_order' AND target = %s "
@@ -248,8 +250,9 @@ def build_mcp_server(
     async def list_my_charges(ctx: Context) -> dict[str, Any]:
         """Every charge and authorization for the customer's orders, from the payment provider. Use it when
         a customer asks about a charge or thinks that they were charged twice or too much."""
-        async with pool.connection() as conn:
-            cur = await conn.execute("SELECT id FROM orders WHERE customer_id = %s", (_current_user(ctx),))
+        user_id = _current_user(ctx)
+        async with as_customer(pool, user_id) as conn:
+            cur = await conn.execute("SELECT id FROM orders WHERE customer_id = %s", (user_id,))
             orders = [r["id"] for r in await cur.fetchall()]
         try:
             if remote is None:
@@ -265,14 +268,18 @@ def build_mcp_server(
 
     @server.tool(annotations=READ)
     async def list_my_tickets(ctx: Context) -> dict[str, Any]:
-        """The customer's support tickets, newest first: number, order, subject, status and age. Use it when
+        """The customer's support tickets, newest first: number, order, subject, status, age and what a human
+        agent answered last. Use it when
         a customer says that they asked before or that nobody answered."""
-        async with pool.connection() as conn:
+        user_id = _current_user(ctx)
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT id AS ticket_id, order_id, subject, status, created_at::date::text AS opened_on, "
-                "extract(day FROM now() - created_at)::int AS days_ago FROM tickets "
+                "extract(day FROM now() - created_at)::int AS days_ago, "
+                "(SELECT text FROM ticket_replies r WHERE r.ticket_id = tickets.id ORDER BY r.id DESC "
+                "LIMIT 1) AS message_from_human_colleague FROM tickets "
                 "WHERE customer_id = %s ORDER BY created_at DESC LIMIT 20",
-                (_current_user(ctx),),
+                (user_id,),
             )
             return {"tickets": await cur.fetchall()}
 
@@ -286,7 +293,7 @@ def build_mcp_server(
         the amount and the limits, and asks the customer to confirm; you do not need to. If a human has to
         decide, it opens a ticket itself. Not for damaged, unwanted or returned items."""
         user_id = _current_user(ctx)
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT terms FROM action_requests WHERE id = %s AND user_id = %s AND target = %s "
                 "AND tool = 'refund_order' AND status IN ('executing', 'unknown')",
@@ -334,7 +341,7 @@ def build_mcp_server(
         }
         request_hash = _request_hash({"order_id": order_id, "address": new_address})
 
-        async with pool.connection() as conn, conn.transaction():
+        async with as_customer(pool, user_id) as conn:
             # Serialize concurrent calls that share a key, then check for a replay.
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{user_id}:{idempotency_key}",)
@@ -406,7 +413,7 @@ def build_mcp_server(
         if order_id:
             order_id = order_id.strip().upper()
         subject, description = subject.strip(), description.strip()
-        async with pool.connection() as conn, conn.transaction():
+        async with as_customer(pool, user_id) as conn:
             # One ticket at a time per customer, so that two requests cannot both find none open.
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"ticket:{user_id}",)
@@ -477,7 +484,7 @@ def build_mcp_server(
         order = await _own_order(order_id, user_id)
         information = redact_secrets(information.strip())
 
-        async with pool.connection() as conn:
+        async with as_customer(pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT 1 FROM cases WHERE order_id = %s AND status = 'open'", (order["id"],)
             )
@@ -497,7 +504,7 @@ def build_mcp_server(
                     "it is and whether it counts as lost."
                 )
 
-        async with pool.connection() as conn, conn.transaction():
+        async with as_customer(pool, user_id) as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"case:{order['id']}",)
             )

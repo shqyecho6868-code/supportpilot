@@ -15,7 +15,7 @@ from supportpilot.executor import Executor
 from supportpilot.handlers import build_handlers
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.webhooks import sign
-from tests.conftest import ALICE, chat, confirm, query
+from tests.conftest import ALICE, bearer, chat, confirm, query
 from tests.test_restart import Server, _free_port
 
 IVY, ORDER, NUMBER = "cust_009", "ORD-9004", "794600000903"  # marked as delivered, $31.98
@@ -308,7 +308,7 @@ async def test_what_cannot_be_reported(desk):
 
 async def _wait_for(client, count):
     for _ in range(100):
-        found = (await client.get("/notifications", headers={"X-User-Id": IVY})).json()["notifications"]
+        found = (await client.get("/notifications", headers=bearer(IVY))).json()["notifications"]
         if len(found) >= count:
             return found
         await asyncio.sleep(0.1)
@@ -317,7 +317,7 @@ async def _wait_for(client, count):
 
 async def test_the_whole_story_through_the_api(make_client, commerce):
     client, app = await make_client(agent_architecture="single")
-    ivy = {"X-User-Id": IVY}
+    ivy = bearer(IVY)
 
     async def webhook(event):
         body = json.dumps(event).encode()
@@ -342,9 +342,7 @@ async def test_the_whole_story_through_the_api(make_client, commerce):
     await chat(client, IVY, f"No one named that works here ({ORDER})", session_id="s2")
     [offer] = await _wait_for(client, 1)
     url = f"/actions/{offer['action_id']}/confirm"
-    assert (
-        await client.post(url, json={"decision": "approve"}, headers={"X-User-Id": ALICE})
-    ).status_code == 404
+    assert (await client.post(url, json={"decision": "approve"}, headers=bearer(ALICE))).status_code == 404
     done = (await client.post(url, json={"decision": "approve"}, headers=ivy)).json()
     assert done["status"] == "succeeded" and "$31.98" in done["message"]
     assert "closed the case" in (await _wait_for(client, 2))[-1]["text"]
@@ -353,7 +351,7 @@ async def test_the_whole_story_through_the_api(make_client, commerce):
     assert case["status"] == "closed"
     timeline = (await client.get(f"/cases/{case['id']}", headers=ivy)).json()["events"]
     assert {e["source"] for e in timeline} == {"customer", "carrier", "agent"}
-    assert (await client.get(f"/cases/{case['id']}", headers={"X-User-Id": ALICE})).status_code == 404
+    assert (await client.get(f"/cases/{case['id']}", headers=bearer(ALICE))).status_code == 404
 
 
 async def test_refund_confirmed_in_the_chat_instead(make_client, commerce):
@@ -373,9 +371,7 @@ async def test_refund_confirmed_in_the_chat_instead(make_client, commerce):
     assert turn["confirmation"]["reason"] == "The carrier accepts that it misdelivered the package."
     # The chat's question belongs to a paused turn; it cannot be answered around it.
     url = f"/actions/{turn['confirmation']['action_id']}/confirm"
-    assert (
-        await client.post(url, json={"decision": "approve"}, headers={"X-User-Id": IVY})
-    ).status_code == 404
+    assert (await client.post(url, json={"decision": "approve"}, headers=bearer(IVY))).status_code == 404
     await confirm(client, IVY, turn["confirmation"]["thread_id"], "approve")
     await query("UPDATE cases SET wake_at = now()")
     assert "closed the case" in (await _wait_for(client, 2))[-1]["text"]
@@ -390,7 +386,7 @@ async def test_notifications_are_pushed_and_none_is_missed_after_a_break(clean_s
             await query("INSERT INTO notifications (user_id, text) VALUES (%s, %s)", IVY, text)
         await query("INSERT INTO notifications (user_id, text) VALUES (%s, 'not hers')", ALICE)
         got = []
-        headers = {"X-User-Id": IVY, "Last-Event-ID": "1"}  # she saw the first one before the break
+        headers = {**bearer(IVY), "Last-Event-ID": "1"}  # she saw the first one before the break
         async with httpx.AsyncClient(base_url=server.url, timeout=10) as client:
             async with client.stream("GET", "/notifications/stream", headers=headers) as resp:
                 async for line in resp.aiter_lines():

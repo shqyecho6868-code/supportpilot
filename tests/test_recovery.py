@@ -10,7 +10,7 @@ from supportpilot.conversations import ConversationStore
 from supportpilot.extraction import IdleExtractor
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.tools import ToolGateway
-from tests.conftest import ALICE, BOB, chat, confirm, fetch_order, query, stored_messages
+from tests.conftest import ALICE, BOB, bearer, chat, confirm, fetch_order, query, stored_messages
 from tests.test_long_term_memory import FakeLongTermMemory
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
@@ -58,7 +58,7 @@ async def _age():
 
 
 async def _history(client, user=ALICE):
-    return (await client.get("/sessions/s/messages", headers={"X-User-Id": user})).json()["messages"]
+    return (await client.get("/sessions/s/messages", headers=bearer(user))).json()["messages"]
 
 
 async def test_crash_while_the_answer_is_written(make_client, monkeypatch):

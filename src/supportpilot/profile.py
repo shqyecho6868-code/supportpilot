@@ -37,6 +37,7 @@ from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.conversations import ConversationStore, Turn
+from supportpilot.db import as_customer
 from supportpilot.guard import redact_secrets, scan, storable, withhold_flagged
 from supportpilot.llm import LLMClient
 from supportpilot.llm.usage import metered
@@ -231,7 +232,7 @@ class CustomerProfiles:
 
     async def export(self, user_id: str) -> dict[str, Any]:
         """Everything kept about the customer, for them to see."""
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT key, value, valid_from, invalid_at FROM customer_facts WHERE user_id = %s "
                 "ORDER BY key, valid_from, id",

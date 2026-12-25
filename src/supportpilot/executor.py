@@ -34,6 +34,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from supportpilot.conversations import ConversationStore
+from supportpilot.db import as_customer
 from supportpilot.observability import get_tracer
 from supportpilot.policy import Decision
 from supportpilot.remote import RemoteError
@@ -157,7 +158,7 @@ class Executor:
             return Outcome("unknown", code="unreadable_answer")
 
     async def list(self, user_id: str, *, limit: int = 50) -> list[Action]:
-        async with self._pool.connection() as conn:
+        async with as_customer(self._pool, user_id) as conn:
             cur = await conn.execute(
                 "SELECT * FROM action_requests WHERE user_id = %s ORDER BY created_at DESC, id LIMIT %s",
                 (user_id, limit),

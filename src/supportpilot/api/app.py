@@ -1,9 +1,7 @@
 """HTTP API.
 
-Authentication is mocked for this stage: the caller's customer id arrives in
-the ``X-User-Id`` header (in production this would come from a verified
-session or JWT). It is the *only* source of identity -- the agent and tools
-never accept a user id from the model or the request body.
+Every request carries a signed, short-lived token (``auth.py``). It is the *only* source of identity -- the
+agent and tools never accept a user id from the model or the request body. The login itself is a mock.
 """
 
 import asyncio
@@ -12,11 +10,12 @@ import binascii
 import datetime as dt
 import json
 import logging
+import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -46,13 +45,17 @@ from supportpilot.api.schemas import (
     ConfirmRequest,
     ConfirmResponse,
     CustomerMemory,
+    LoginRequest,
+    LoginResponse,
     MessagePage,
     Notification,
     NotificationPage,
     ReadThrough,
     SearchPage,
     SessionPage,
+    TicketReply,
 )
+from supportpilot.auth import Identity, InvalidToken, issue, verify
 from supportpilot.cases import CaseStore, CaseWorker
 from supportpilot.config import Settings, get_settings
 from supportpilot.conversations import ConversationStore, SessionOwnershipError
@@ -80,6 +83,8 @@ from supportpilot.observability import configure_tracing
 from supportpilot.policy import RefundLimits
 from supportpilot.profile import CustomerProfiles
 from supportpilot.remote import RemoteServers
+from supportpilot.staff import StaffDesk, TicketClosed
+from supportpilot.streams import SseEvent, StreamLost, TurnEvents, turn_lock_key
 from supportpilot.summarizer import ConversationSummarizer
 from supportpilot.tools import ToolGateway
 from supportpilot.webhooks import valid
@@ -102,6 +107,7 @@ class AppContext:
     profiles: CustomerProfiles
     executor: Executor
     cases: CaseStore
+    events: TurnEvents
     extractor: IdleExtractor | None  # None: extraction is off, or runs after every turn
 
 
@@ -126,6 +132,9 @@ def create_app(
     remote: RemoteServers | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
+    jwt_secret = settings.jwt_secret or secrets.token_hex(32)
+    if not settings.jwt_secret:
+        log.warning("JWT_SECRET is not set: tokens are valid for this process only")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -245,6 +254,7 @@ def create_app(
                 profiles,
                 executor,
                 cases,
+                TurnEvents(redis),
                 extractor,
             )
             workers = {
@@ -275,17 +285,42 @@ def create_app(
     def get_ctx(request: Request) -> AppContext:
         return request.app.state.ctx
 
-    async def current_user(
-        ctx: Annotated[AppContext, Depends(get_ctx)],
-        x_user_id: Annotated[str | None, Header()] = None,
-    ) -> str:
-        if not x_user_id:
-            raise HTTPException(401, "Missing X-User-Id header")
+    async def signed_in(authorization: Annotated[str | None, Header()] = None) -> Identity:
+        scheme, _, token = (authorization or "").partition(" ")
+        try:
+            if scheme.lower() != "bearer":
+                raise InvalidToken("missing")
+            return verify(jwt_secret, token)
+        except InvalidToken:
+            raise HTTPException(
+                401,
+                "Sign in first, or again: tokens expire.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from None
+
+    async def current_user(identity: Annotated[Identity, Depends(signed_in)]) -> str:
+        """The signed-in customer's id."""
+        if identity.role != "customer":
+            raise HTTPException(403, "Only for customers")
+        return identity.id
+
+    @app.post("/auth/login")
+    async def login(body: LoginRequest, ctx: Annotated[AppContext, Depends(get_ctx)]) -> LoginResponse:
+        """A mock: whoever names an existing id gets its token (DEMO_LOGIN)."""
+        if not settings.demo_login:
+            raise HTTPException(404, "Not found")
         async with ctx.pool.connection() as conn:
-            cur = await conn.execute("SELECT 1 FROM customers WHERE id = %s", (x_user_id,))
-            if await cur.fetchone() is None:
-                raise HTTPException(401, "Unknown user")
-        return x_user_id
+            cur = await conn.execute(
+                "SELECT 'customer' AS role FROM customers WHERE id = %(id)s "
+                "UNION ALL SELECT 'staff' FROM staff WHERE id = %(id)s",
+                {"id": body.user_id},
+            )
+            found = await cur.fetchone()
+        if found is None:
+            raise HTTPException(401, "Unknown user")
+        token = issue(jwt_secret, body.user_id, found["role"], minutes=settings.jwt_minutes)
+        seconds = int(settings.jwt_minutes * 60)
+        return LoginResponse(access_token=token, role=found["role"], expires_in=seconds)
 
     @app.get("/health")
     async def health(ctx: Annotated[AppContext, Depends(get_ctx)]) -> JSONResponse:
@@ -417,7 +452,7 @@ def create_app(
         # Held until the turn is over: two turns at once would not see each other's messages.
         turn_lock = None
         try:
-            turn_lock = await Lock.take(ctx.redis, f"sp:lock:turn:{session_id}")
+            turn_lock = await Lock.take(ctx.redis, turn_lock_key(session_id))
         except Busy:
             raise HTTPException(409, "Your previous message is still being answered.") from None
         except RedisError:
@@ -455,10 +490,12 @@ def create_app(
             "tokens_used": await ctx.memory.tokens_used(session_id),
         }
 
-        def sse(event: str, data: dict[str, Any]) -> dict[str, str]:
-            return {"event": event, "data": json.dumps(data)}
+        queue: asyncio.Queue[SseEvent | None] = asyncio.Queue()
 
-        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        async def emit(event: str, data: dict[str, Any]) -> None:
+            await queue.put(await ctx.events.add(thread_id, event, data))
+
+        await emit("meta", {"session_id": session_id, "thread_id": thread_id})
 
         async def run_turn() -> None:
             # Runs in its own task, so the trace context and the usage meter cover exactly one turn
@@ -476,34 +513,79 @@ def create_app(
                     ) as root,
                 ):
                     async for chunk in ctx.graph.astream(initial, config, stream_mode="custom"):
-                        await queue.put(sse(chunk["type"], chunk))
+                        await emit(chunk["type"], chunk)
                     done = await finish_turn(ctx, user_id, session_id, thread_id, body.message, meter, root)
                 if done["interrupted"]:
-                    await queue.put(sse("confirmation_required", done["result"]))
+                    await emit("confirmation_required", done["result"])
                 else:
-                    await queue.put(sse("final", done["result"]))
-                await queue.put(sse("usage", done["usage"]))
+                    await emit("final", done["result"])
+                await emit("usage", done["usage"])
             except Exception:
                 log.exception("chat turn failed (thread %s)", thread_id)
                 message = await record_failure(ctx, user_id, session_id, thread_id)
-                await queue.put(sse("error", {"thread_id": thread_id, "message": message}))
+                await emit("error", {"thread_id": thread_id, "message": message})
             finally:
                 if turn_lock:
                     await turn_lock.release()
                 ctx.tracer.flush()
+                await emit("done", {})
                 await queue.put(None)
 
         # Started here and not in the generator below, which never runs if the customer is gone already.
         task = ctx.background.spawn(run_turn())
 
-        async def events() -> AsyncIterator[dict[str, str]]:
-            yield sse("meta", {"session_id": session_id, "thread_id": thread_id})
+        async def events() -> AsyncIterator[SseEvent]:
             while (item := await queue.get()) is not None:
                 yield item
             await task
-            yield sse("done", {})
 
         return EventSourceResponse(events())
+
+    @app.get("/chat/{thread_id}/events")
+    async def resume_stream(
+        thread_id: str,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+        last_event_id: Annotated[str, Header(pattern=r"^\d{1,19}(-\d{1,19})?$")] = "0",
+    ) -> EventSourceResponse:
+        """The rest of a turn whose connection was lost: the events after ``Last-Event-ID``."""
+        turn = None if "\x00" in thread_id else await ctx.store.turn(user_id, thread_id)
+        if turn is None:
+            raise HTTPException(404, "Unknown thread")
+
+        async def events() -> AsyncIterator[SseEvent]:
+            try:
+                async for item in ctx.events.follow(thread_id, turn["session_id"], last_event_id):
+                    yield item
+            except StreamLost:
+                event, data = await outcome_of(ctx, user_id, turn["session_id"], thread_id)
+                yield {"event": event, "data": json.dumps(data)}
+                yield {"event": "done", "data": "{}"}
+
+        return EventSourceResponse(events())
+
+    async def outcome_of(
+        ctx: AppContext, user_id: str, session_id: str, thread_id: str
+    ) -> tuple[str, dict[str, Any]]:
+        """How a turn ended, from Postgres. Nobody is working on it any more, unless Redis is down."""
+        turn = await ctx.store.turn(user_id, thread_id)
+        if turn["status"] is None:
+            try:
+                running = await ctx.redis.exists(turn_lock_key(session_id))
+            except RedisError:
+                running = True  # perhaps
+            if running:
+                return "error", {
+                    "thread_id": thread_id,
+                    "message": "Still being answered. Please look again.",
+                }
+            message = await record_failure(ctx, user_id, session_id, thread_id)
+            return "error", {"thread_id": thread_id, "message": message}
+        if turn["status"] == "awaiting_confirmation":
+            state = await ctx.graph.aget_state({"configurable": {"thread_id": thread_id}})
+            if state.interrupts:
+                return "confirmation_required", {"thread_id": thread_id, **state.interrupts[0].value}
+        return "final", {"thread_id": thread_id, "reply": turn["reply"]}
 
     @app.post("/confirm")
     async def confirm(
@@ -749,6 +831,7 @@ def create_app(
     async def notification_stream(
         ctx: Annotated[AppContext, Depends(get_ctx)],
         user_id: Annotated[str, Depends(current_user)],
+        identity: Annotated[Identity, Depends(signed_in)],
         last_event_id: Annotated[int, Header()] = 0,
     ) -> EventSourceResponse:
         """Unread notifications, then new ones as they are written. The browser opened this connection, so
@@ -756,7 +839,7 @@ def create_app(
 
         async def events() -> AsyncIterator[dict[str, str]]:
             seen = last_event_id
-            while True:
+            while dt.datetime.now(dt.UTC) < identity.expires_at:  # then the client signs in and reconnects
                 for n in await ctx.cases.notifications(user_id, after=seen):
                     seen = n["id"]
                     data = Notification.model_validate(n).model_dump_json()
@@ -764,6 +847,50 @@ def create_app(
                 await asyncio.sleep(1)  # any instance may have written it, so the database is asked
 
         return EventSourceResponse(events())
+
+    # -- human agents --------------------------------------------------------------------------------------
+
+    async def current_staff(identity: Annotated[Identity, Depends(signed_in)]) -> str:
+        if identity.role != "staff":
+            raise HTTPException(403, "Only for staff")
+        return identity.id
+
+    @app.get("/staff/tickets")
+    async def staff_tickets(
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        _staff: Annotated[str, Depends(current_staff)],
+        status: Literal["open", "closed"] = "open",
+    ) -> dict[str, Any]:
+        return {"tickets": await StaffDesk(ctx.pool).tickets(status)}
+
+    @app.get("/staff/tickets/{ticket_id}")
+    async def staff_ticket(
+        ticket_id: str,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        _staff: Annotated[str, Depends(current_staff)],
+    ) -> dict[str, Any]:
+        """The handover: what the assistant did, what is open, what was refused and why."""
+        found = None if "\x00" in ticket_id else await StaffDesk(ctx.pool).handover(ticket_id)
+        if found is None:
+            raise HTTPException(404, "Unknown ticket")
+        return found
+
+    @app.post("/staff/tickets/{ticket_id}/reply", status_code=204)
+    async def staff_reply(
+        ticket_id: str,
+        body: TicketReply,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        staff_id: Annotated[str, Depends(current_staff)],
+    ) -> None:
+        """Answer the customer, who gets it as a notification."""
+        try:
+            known = "\x00" not in ticket_id and await StaffDesk(ctx.pool).reply(
+                ticket_id, staff_id, body.text.replace("\x00", ""), close=body.close
+            )
+        except TicketClosed:
+            raise HTTPException(409, "This ticket is closed") from None
+        if not known:
+            raise HTTPException(404, "Unknown ticket")
 
     @app.get("/memory")
     async def show_memory(

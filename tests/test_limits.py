@@ -7,7 +7,17 @@ from redis.exceptions import ConnectionError as RedisDown
 
 from supportpilot.limits import Busy, Lock
 from supportpilot.llm.rule_based import RuleBasedLLM
-from tests.conftest import ALICE, BOB, TEST_REDIS_URL, chat, confirm, fetch_order, query, stored_messages
+from tests.conftest import (
+    ALICE,
+    BOB,
+    TEST_REDIS_URL,
+    bearer,
+    chat,
+    confirm,
+    fetch_order,
+    query,
+    stored_messages,
+)
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 
@@ -21,9 +31,7 @@ class Counting(RuleBasedLLM):
 
 
 async def _post(client, message, user=ALICE, session="s"):
-    return await client.post(
-        "/chat", json={"message": message, "session_id": session}, headers={"X-User-Id": user}
-    )
+    return await client.post("/chat", json={"message": message, "session_id": session}, headers=bearer(user))
 
 
 async def test_too_many_messages_are_refused_before_any_model_call(make_client, monkeypatch):
@@ -41,7 +49,7 @@ async def test_too_many_messages_are_refused_before_any_model_call(make_client, 
     assert (await _post(client, "List my orders", user=BOB, session="b")).status_code == 200
     assert (await confirm(client, ALICE, question["thread_id"], "approve")).status_code == 200
     assert (await fetch_order("ORD-1001"))["address_events"] == 1
-    assert (await client.get("/sessions", headers={"X-User-Id": ALICE})).status_code == 200
+    assert (await client.get("/sessions", headers=bearer(ALICE))).status_code == 200
 
     monkeypatch.setattr("supportpilot.limits.time.time", lambda: 1_800_000_070.0)
     assert (await _post(client, "List my orders")).status_code == 200

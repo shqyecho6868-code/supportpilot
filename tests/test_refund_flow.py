@@ -10,7 +10,7 @@ from supportpilot.actions import UNKNOWN
 from supportpilot.commerce.servers import Fault
 from supportpilot.llm.base import LLMTurn
 from supportpilot.llm.rule_based import RuleBasedLLM
-from tests.conftest import ALICE, chat, confirm, query, stored_messages
+from tests.conftest import ALICE, bearer, chat, confirm, query, stored_messages
 
 FRANK = "cust_006"
 LINE = "refund_order(order_id=ORD-6001)"
@@ -69,9 +69,9 @@ async def test_unknown_result_corrects_the_conversation_later(api, commerce):
     assert len(commerce.ledger.refunds()) == 1
     [turn] = await app.state.ctx.store.turns_between("s", after=0)
     assert turn.actions == [f"{LINE} succeeded"]
-    listed = (await client.get("/actions", headers={"X-User-Id": FRANK})).json()["actions"]
+    listed = (await client.get("/actions", headers=bearer(FRANK))).json()["actions"]
     assert [(a["target"], a["status"]) for a in listed] == [("ORD-6001", "succeeded")]
-    assert (await client.get("/actions", headers={"X-User-Id": ALICE})).json() == {"actions": []}
+    assert (await client.get("/actions", headers=bearer(ALICE))).json() == {"actions": []}
 
 
 async def test_result_that_arrives_while_the_answer_is_written(make_client, commerce):
@@ -194,7 +194,7 @@ async def test_repeated_click_does_not_answer_the_next_question(make_client, com
     assert [r["order_ref"] for r in commerce.ledger.refunds()] == ["ORD-7001"]
     # An answer that does not say which question it is about is refused as well.
     body = {"thread_id": first["thread_id"], "decision": "approve"}
-    assert (await client.post("/confirm", json=body, headers={"X-User-Id": GRACE})).status_code == 422
+    assert (await client.post("/confirm", json=body, headers=bearer(GRACE))).status_code == 422
     assert (
         await confirm(client, GRACE, first["thread_id"], "approve", second["action_id"])
     ).status_code == 200
@@ -240,7 +240,7 @@ async def test_crash_when_the_same_call_already_failed_in_the_turn(
         question = (await chat(client, user, "refund", session_id="s"))["confirmation"]
     await _killed_while_sending(client, app, user, question["thread_id"], monkeypatch)
     monkeypatch.setattr("supportpilot.recovery.MAY_BE_RUNNING", dt.timedelta(0))
-    [_, reply] = (await client.get("/sessions/s/messages", headers={"X-User-Id": user})).json()["messages"]
+    [_, reply] = (await client.get("/sessions/s/messages", headers=bearer(user))).json()["messages"]
     assert reply["actions"][-1] == f"refund_order(order_id={order}) succeeded"
     assert "FAILED" in " ".join(reply["actions"][:-1])
     assert "the order was refunded" in reply["content"] and "try again" not in reply["content"]
@@ -263,7 +263,7 @@ async def test_history_while_the_answer_about_a_no_is_written(make_client, comme
     commerce.faults.append(Fault("create_refund", "decline"))
     answering = asyncio.create_task(confirm(client, FRANK, question["thread_id"], decision))
     await writing.wait()
-    [_, reply] = (await client.get("/sessions/s/messages", headers={"X-User-Id": FRANK})).json()["messages"]
+    [_, reply] = (await client.get("/sessions/s/messages", headers=bearer(FRANK))).json()["messages"]
     go_on.set()
     await answering
     assert "still being written" in reply["content"] and "FAILED" in reply["actions"][0]
@@ -382,7 +382,7 @@ async def test_internal_notes_are_not_shown_to_the_customer(api, commerce):
     commerce.faults.append(Fault("get_refund", "error_before", times=9))
     await query("UPDATE action_requests SET started_at = now() - interval '1 hour'")
     await _check_now(app)
-    actions = (await client.get("/actions", headers={"X-User-Id": FRANK})).json()["actions"]
+    actions = (await client.get("/actions", headers=bearer(FRANK))).json()["actions"]
     [action] = [a for a in actions if a["tool"] == "refund_order"]
     assert action["status"] == "unknown" and action["ticket_id"]
     assert "by hand" not in str(actions)

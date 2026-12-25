@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     # A change whose sender died is picked up after this time (executor.py).
     action_lease_seconds: float = 30.0
 
+    # Tokens are signed with this. Unset: a random one per process, so tokens end with it.
+    jwt_secret: str | None = None
+    jwt_minutes: float = 15.0
+    # POST /auth/login gives a token to whoever names an id: for demos. A real deployment turns it off and
+    # gets its tokens from an identity provider.
+    demo_login: bool = True
+
     # Cases that take days (cases.py). The carrier signs its webhook calls with this secret. A forged call
     # could only make us look at a case early: what the carrier said is always fetched from the carrier.
     webhook_secret: str = "dev-secret"

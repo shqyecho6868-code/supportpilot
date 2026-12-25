@@ -106,6 +106,22 @@ class ActionPage(BaseModel):
     actions: list[ActionInfo]
 
 
+class TicketReply(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    close: bool = False
+
+
+class LoginRequest(BaseModel):
+    user_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    role: Literal["customer", "staff"]
+    expires_in: int  # seconds
+
+
 class ActionAnswer(BaseModel):
     decision: Literal["approve", "reject"]
 

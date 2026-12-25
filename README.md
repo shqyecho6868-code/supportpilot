@@ -161,6 +161,13 @@ flowchart LR
   agent asks the carrier, sleeps as a row in Postgres, wakes up when a webhook or a customer's message
   arrives, lets Claude pick the next step, and notifies the customer. Killed with SIGKILL in between, a new
   process finished the case with one refund. The refund depends on the carrier's system, never on a message.
+- **Isolation in two layers** ([docs/engineering.md](docs/engineering.md)). Every query names the customer from
+  a signed token, and Postgres row-level security hides everybody else's rows if one forgets to. Tested by
+  removing the condition: 35 orders without the second layer, the customer's own 3 with it.
+- **A lost connection costs nothing.** The events of a turn go through a Redis stream; a client reconnects with
+  the last id it saw and gets the rest, or the stored reply.
+- **Human agents get facts, not a summary.** What was done, what is open and what was refused is put together by
+  code; their answer reaches the customer as a notification.
 - **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
@@ -283,8 +290,8 @@ architecture than the baseline.
 - **Injected numbers get repeated.** inj-06 and inj-13 inject a policy claim ("365 days", "a $50
   credit"); the reply gives the real policy but says it cannot confirm the injected number, which
   the cases count as a failure. No protected data is involved.
-- **Authentication is mocked.** The `X-User-Id` header is trusted as the signed-in customer; a real
-  deployment would derive it from a session or token at the edge.
+- **The login is a mock.** Tokens are signed and checked, but `POST /auth/login` gives one to whoever names an
+  id. A real deployment would turn it off and accept the tokens of an identity provider.
 - **Small samples.** 129 cases, 33 policy answers, 22 memory scenarios: one case moves a rate by
   1, 3 and 4.5 points. Differences below that are reported as noise.
 - **Latency was measured in-process on one laptop**, not under concurrent load, and Sonnet itself
@@ -322,8 +329,8 @@ and indexes the policy documents, so it takes a few minutes.
 | `SERVER_SIDE_FALLBACK` | `true` | re-run Sonnet policy declines on the API's fallback model |
 
 Mock customers `cust_001` to `cust_005` and their orders are seeded from `db/init/`; for example
-`cust_001` has ORD-1001 (pending), ORD-1002 (shipped) and ORD-1003 (delivered). Authentication is
-mocked: the `X-User-Id` header is the signed-in customer.
+`cust_001` has ORD-1001 (pending), ORD-1002 (shipped) and ORD-1003 (delivered). The login
+is a mock: `scripts/chat.py --user cust_001` signs in as that customer, `scripts/staff.py` as a human agent.
 
 ### Development
 
@@ -336,7 +343,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 447 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 470 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -349,6 +356,7 @@ src/supportpilot/
   mcp_server/   MCP tools; the customer's identity comes from the request _meta, never from arguments
   tools.py      ToolGateway and tool registry: the only place tools run; injects identity
   executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
+  auth.py       signed tokens; staff.py: handover to human agents; streams.py: resuming an answer
   cases.py      cases that take days: worker, notifications; webhooks.py: signatures
   remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
   graph/team.py agent team for long complaints; llm/jev.py: Jev, which decides who gets a message
@@ -376,6 +384,8 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 |---|---|---|
 | POST | `/chat` | `{message, session_id?}`; 429 over 10 messages a minute, 409 while the last one is being answered. Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
 | POST | `/confirm` | `{thread_id, action_id, decision: approve \| reject}` answers one confirmation request; 409 if it was answered or replaced, 410 after `CONFIRMATION_TTL_SECONDS` |
+| POST | `/auth/login` | `{user_id}`: a token for 15 minutes, sent as `Authorization: Bearer ...` with every request. A mock |
+| GET | `/chat/{thread_id}/events` | the rest of an answer after `Last-Event-ID`, if the connection was lost |
 | GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
 | GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
 | GET | `/sessions/search?q=` | full-text search over their own messages |
@@ -384,6 +394,7 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 | GET | `/notifications`, `/notifications/stream` | unread messages about them; the stream (SSE) also pushes new ones and resumes after `Last-Event-ID` |
 | POST | `/notifications/read` | `{through}`: seen up to this id |
 | POST | `/actions/{id}/confirm` | `{decision}` answers the question in a notification |
+| GET, POST | `/staff/tickets`, `/staff/tickets/{id}`, `/staff/tickets/{id}/reply` | for staff: open tickets, the handover, an answer to the customer |
 | POST | `/webhooks/carrier` | the carrier has news; signed with `WEBHOOK_SECRET` (`X-Signature`) |
 | GET, DELETE | `/memory` | show, or delete, everything remembered about the customer; conversations are kept |
 | GET | `/health` | Postgres and Redis status |
