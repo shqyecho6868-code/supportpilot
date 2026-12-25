@@ -498,8 +498,9 @@ run-to-run noise; p95 is the 8th-slowest of 158 turns.
 (`LONG_TERM_MEMORY_TRIGGER=session_idle`); the table above is the earlier per-turn design. The change is
 about completeness (the model reads the whole conversation, failures are retried), not cost: with little
 traffic each extraction may find the prompt cache cold and pay about $0.0015 instead of $0.0001 for
-mem0's 12k-token prompt. Its cost and recall have not been measured yet
-(`memory_bench.py --variant session_idle`).
+mem0's 12k-token prompt. A small run on 2026-12-25 (Haiku, only the 22 memory scenarios, one session each)
+recalled 22 of 22 facts with 22 extraction calls at $0.0002 each, most of them with a warm cache. The
+cost per turn on the full set is not measured yet (`memory_bench.py --variant session_idle`).
 
 
 ## Baselines
