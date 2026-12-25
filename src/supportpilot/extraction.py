@@ -10,9 +10,11 @@ conversation's ``extracted_through`` position. Any number of API instances can r
   batch is claimed again. Memories carry the batch id, so if they were already written the retry only
   moves the position.
 * A failure is retried with backoff, for as long as it takes. A crash backs off too: every claim
-  counts as an attempt and later leases are longer. Only a batch the model keeps answering unusably
-  (``MAX_UNUSABLE``) is parked with an error in the log, because each of those attempts costs money;
-  the next message in that conversation makes it due again.
+  counts as an attempt and later leases are longer.
+* An answer the model cut off or refused is different: the same batch would probably fail again, and
+  each try costs money. The next batch is half the size, until the turn that causes it is alone. After
+  ``MAX_UNUSABLE`` such answers in a row that one turn is skipped with an error in the log, so it cannot
+  hold up everything said after it.
 
 mem0 and our tables commit separately, so this is at-least-once plus that check, not a distributed
 transaction: a mem0 call that outlives its lease could still be repeated.
@@ -45,6 +47,7 @@ class Claim:
     after: int
     through: int | None  # set when a previous worker had already pinned the batch
     attempts: int  # earlier attempts at this batch
+    unusable: int  # unusable answers since the position last moved
 
 
 def exchange(turns: list[Turn]) -> list[dict[str, str]]:
@@ -138,15 +141,11 @@ class IdleExtractor:
                 await self._process(claim)
                 root.update(metadata={"cost_usd": round(meter.cost, 6), "tokens": meter.total_tokens})
         except Exception as exc:  # noqa: BLE001
-            if _unusable(exc) and claim.attempts + 1 >= MAX_UNUSABLE:
-                log.error("giving up on extracting %s for now", claim.session_id, exc_info=True)
-                await self._release(claim, None)
-            else:
-                delay = min(60 * 2**claim.attempts, 6 * 3600)
-                log.warning(
-                    "memory extraction of %s failed; retry in %ds", claim.session_id, delay, exc_info=True
-                )
-                await self._release(claim, delay)
+            delay = min(60 * 2**claim.attempts, 6 * 3600)
+            log.warning(
+                "memory extraction of %s failed; retry in %ds", claim.session_id, delay, exc_info=True
+            )
+            await self._release(claim, delay, unusable=_unusable(exc))
         return True
 
     async def _claim(self) -> Claim | None:
@@ -160,7 +159,7 @@ class IdleExtractor:
                     SELECT id FROM conversations
                     WHERE extract_after <= now() AND (lease_until IS NULL OR lease_until < now())
                     ORDER BY extract_after LIMIT 1 FOR UPDATE SKIP LOCKED)
-                RETURNING id, user_id, extracted_through, batch_through, extraction_attempts
+                RETURNING id, user_id, extracted_through, batch_through, extraction_attempts, unusable_answers
                 """,
                 (lease_id, self._lease),
             )
@@ -174,11 +173,13 @@ class IdleExtractor:
             after=row["extracted_through"],
             through=row["batch_through"],
             attempts=row["extraction_attempts"] - 1,
+            unusable=row["unusable_answers"],
         )
 
     async def _process(self, claim: Claim) -> None:
+        limit = max(1, self._max_turns >> claim.unusable)
         turns = await self._store.turns_between(
-            claim.session_id, after=claim.after, through=claim.through, limit=self._max_turns
+            claim.session_id, after=claim.after, through=claim.through, limit=limit
         )
         if not turns:
             await self._nothing_finished(claim)
@@ -199,6 +200,12 @@ class IdleExtractor:
             try:
                 await self._long_term.remember(
                     claim.user_id, exchange(kept), {"session_id": claim.session_id, "batch_id": batch_id}
+                )
+            except Exception as exc:
+                if not (_unusable(exc) and len(turns) == 1 and claim.unusable + 1 >= MAX_UNUSABLE):
+                    raise
+                log.error(
+                    "no usable extraction of %s turn %s; skipped", claim.session_id, through, exc_info=True
                 )
             finally:
                 # Deleted while the model was reading: take it back out, even if mem0 failed half-way.
@@ -224,7 +231,7 @@ class IdleExtractor:
                 """
                 UPDATE conversations c SET
                     extracted_through = %(through)s, batch_through = NULL, extraction_attempts = 0,
-                    lease_id = NULL, lease_until = NULL,
+                    unusable_answers = 0, lease_id = NULL, lease_until = NULL,
                     extract_after = CASE WHEN EXISTS (
                         SELECT 1 FROM messages m WHERE m.session_id = c.id AND m.turn_seq > %(through)s)
                         THEN extract_after END
@@ -259,16 +266,26 @@ class IdleExtractor:
         )
         return await cur.fetchone() is not None
 
-    async def _release(self, claim: Claim, delay: float | None) -> None:
-        """Give the batch back, due again after ``delay`` seconds (None: not on its own)."""
+    async def _release(self, claim: Claim, delay: float, *, unusable: bool) -> None:
+        """Give the batch back, due again after ``delay`` seconds.
+
+        After an unusable answer the batch is unpinned, so that the next one can be smaller. That is
+        safe: such an answer is rejected before mem0 stores anything."""
         async with self._pool.connection() as conn:
             await conn.execute(
                 "UPDATE conversations SET lease_id = NULL, lease_until = NULL, "
                 # A customer who wrote meanwhile has reset the attempts: then keep the new schedule.
                 "extract_after = CASE WHEN extraction_attempts = 0 THEN extract_after "
-                "ELSE GREATEST(extract_after, now()) + make_interval(secs => %s) END "
-                "WHERE id = %s AND lease_id = %s",
-                (delay, claim.session_id, claim.lease_id),
+                "ELSE GREATEST(extract_after, now()) + make_interval(secs => %(delay)s) END, "
+                "batch_through = CASE WHEN %(unusable)s THEN NULL ELSE batch_through END, "
+                "unusable_answers = unusable_answers + %(unusable)s::int "
+                "WHERE id = %(session)s AND lease_id = %(lease)s",
+                {
+                    "delay": delay,
+                    "unusable": unusable,
+                    "session": claim.session_id,
+                    "lease": claim.lease_id,
+                },
             )
 
     async def _cleared_at(self, claim: Claim) -> dt.datetime | None:

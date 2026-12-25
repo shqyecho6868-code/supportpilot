@@ -143,7 +143,9 @@ def check_extraction(text: str, stop_reason: str | None) -> None:
             data = json.loads(body, strict=False)
         except json.JSONDecodeError:
             data = json.loads(extract_json(body), strict=False)
-        if isinstance(data["memory"], list):
+        # An item without "text" would be skipped, or crash mem0 in a way that looks like an outage.
+        items = data["memory"]
+        if isinstance(items, list) and all(isinstance(item["text"], str) for item in items):
             return
     except (ValueError, KeyError, TypeError):
         pass

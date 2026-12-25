@@ -55,11 +55,11 @@ MAX_VALUE = 200
 # What a message must mention before it can withdraw a fact.
 _TOPIC = {
     "preferred_name": r"name|call me",
-    "home_address": r"address|live|living|mov(e|ed|ing)|home",
+    "home_address": r"address|live|living|mov(e|ed|ing)|home|no longer (at|in)|not at|i(['’]ve| have)? left",
     "delivery_instructions": r"deliver|leave|package|parcel|door|instruction",
     "contact_preference": r"contact|call|text|e-?mail|phone|reach",
     "preferred_carrier": r"carrier|ups|fedex|usps|dhl|ship",
-    "membership": r"member|plus|cancel",
+    "membership": r"member|plus",
 }
 
 DAILY_NOTE_PROMPT = f"""\
@@ -137,14 +137,26 @@ class IncompleteOutput(RuntimeError):
     """The model refused or returned something unusable; the day stays undone."""
 
 
+_WORD = re.compile(r"[^\W\d_]+")
+# Thai, Lao, Japanese and Chinese are written without spaces: a "word" is a whole phrase there.
+_UNSPACED = re.compile(r"[\u0e00-\u0eff\u3040-\u30ff\u3400-\u9fff]")
+
+
 def _supported(key: str, value: str, source: str) -> bool:
     """Whether the customer's message backs this value (or, for '', withdraws the fact)."""
     if not value:
         return re.search(rf"\b(?:{_TOPIC[key]})", source, re.I) is not None
-    if not set(re.findall(r"\d+", value)) <= set(re.findall(r"\d+", source)):
+    numbers = set(re.findall(r"\d+", value))
+    if not numbers <= set(re.findall(r"\d+", source)):
         return False
-    words = {w for w in re.findall(r"[^\W\d_]+", value.casefold()) if len(w) > 2}
-    found = words & set(re.findall(r"[^\W\d_]+", source.casefold()))
+    source = source.casefold()
+    said = set(_WORD.findall(source))
+    words = set(_WORD.findall(value.casefold()))
+    if key != "preferred_name":
+        words = {w for w in words if len(w) > 2} or words  # "at", "to", "OR" say little
+    if not words:
+        return bool(numbers)
+    found = [w for w in words if w in said or (_UNSPACED.search(w) and w in source)]
     return len(found) >= (len(words) if key == "preferred_name" else 0.6 * len(words))
 
 
@@ -242,7 +254,7 @@ class CustomerProfiles:
                 "UPDATE conversations c SET extracted_through = GREATEST(extracted_through, COALESCE("
                 "(SELECT max(turn_seq) FROM messages m WHERE m.session_id = c.id), 0)), "
                 "extract_after = NULL, batch_through = NULL, lease_id = NULL, lease_until = NULL, "
-                "extraction_attempts = 0 WHERE id = ANY(%s)",
+                "extraction_attempts = 0, unusable_answers = 0 WHERE id = ANY(%s)",
                 (sessions,),
             )
             await conn.execute(

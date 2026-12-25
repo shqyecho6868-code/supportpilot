@@ -172,6 +172,26 @@ async def test_fact_may_be_worded_slightly_differently(pool):
     assert len(checked_facts(proposed, [turn])) == 1
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "message", "kept"),
+    [
+        ("home_address", "", "I'm no longer at 12 Oak Ave", True),
+        ("home_address", "", "I've left Portland for good", True),
+        ("home_address", "上海市世纪大道100号", "我搬家了，新地址是上海市世纪大道100号", True),
+        ("home_address", "北京市长安街100号", "我搬家了，新地址是上海市世纪大道100号", False),
+        ("preferred_name", "Ed", "Call me Ed please", True),
+        ("preferred_name", "Ed", "where is my order?", False),
+        ("preferred_name", "李明", "where is my order?", False),
+        ("preferred_name", "!!", "call me !!", False),
+        ("membership", "", "please cancel my order", False),
+    ],
+)
+async def test_support_for_short_names_other_scripts_and_withdrawals(pool, key, value, message, kept):
+    seq = await _say(pool, message, days_ago=1)
+    [turn] = await ConversationStore(pool).turns_between(f"{ALICE}-1", after=0)
+    assert bool(checked_facts([{"key": key, "value": value, "turn": seq}], [turn])) is kept
+
+
 async def test_running_one_day_does_the_earlier_ones_first(pool):
     """Regression: a later day run first let an older address come back afterwards."""
     await _say(pool, "I moved to 12 Oak Ave, Portland.", days_ago=3)

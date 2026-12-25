@@ -6,6 +6,7 @@ import pytest
 from redis.asyncio import Redis
 
 from supportpilot.conversations import FAILED_REPLY, NO_REPLY, ConversationStore, SessionOwnershipError
+from supportpilot.db import ensure_conversation_schema
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.memory import ConversationMemory
 from tests.conftest import (
@@ -292,6 +293,38 @@ async def test_conversation_goes_on_while_redis_is_down(make_client):
     turn = await chat(client, ALICE, "List my orders", session_id="s-down")
     assert turn["error"] is None and "ORD-1001" in turn["reply"]
     assert [m["status"] for m in await stored_messages("s-down")] == ["received", "completed"] * 2
+
+
+async def test_confirmation_while_redis_is_down(make_client):
+    from redis.exceptions import ConnectionError as RedisDown
+
+    client, app = await make_client()
+    thread_id = (await chat(client, ALICE, CHANGE_1001, session_id="s"))["confirmation"]["thread_id"]
+
+    async def down(*args, **kwargs):
+        raise RedisDown("down")
+
+    redis = app.state.ctx.redis
+    lock, redis.set = redis.set, down
+    refused = await confirm(client, ALICE, thread_id, "approve")
+    assert refused.status_code == 503 and "Nothing was changed" in refused.text
+    assert (await fetch_order("ORD-1001"))["address_events"] == 0
+    # Redis goes away while the change is being made: the customer still hears that it was made.
+    redis.set, redis.delete = lock, down
+    assert (await confirm(client, ALICE, thread_id, "approve")).status_code == 200
+    assert (await fetch_order("ORD-1001"))["address_events"] == 1
+
+
+async def test_table_from_an_earlier_version_gets_the_new_columns(pool):
+    """Regression: CREATE TABLE IF NOT EXISTS left them out, and summaries silently stopped."""
+    new = "summary_retry_turns, unusable_answers"
+    await query("ALTER TABLE conversations DROP COLUMN summary_retry_turns, DROP COLUMN unusable_answers")
+    await ensure_conversation_schema(pool)
+    await ensure_conversation_schema(pool)
+    await ConversationStore(pool).begin_turn("s", ALICE, "t", "hello")
+    assert await query(f"SELECT {new} FROM conversations") == [
+        {"summary_retry_turns": 0, "unusable_answers": 0}
+    ]
 
 
 async def test_nul_in_a_path_or_cursor_is_a_client_error(client):

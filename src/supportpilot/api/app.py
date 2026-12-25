@@ -24,6 +24,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sse_starlette import EventSourceResponse
 
 from supportpilot.api.schemas import (
@@ -412,7 +413,14 @@ def create_app(
 
         # One resume per thread at a time; the tool's idempotency key backs this up.
         lock_key = f"sp:lock:confirm:{body.thread_id}"
-        if not await ctx.redis.set(lock_key, user_id, nx=True, ex=120):
+        try:
+            locked = await ctx.redis.set(lock_key, user_id, nx=True, ex=120)
+        except RedisError as exc:
+            log.warning("confirmation lock unavailable", exc_info=True)
+            raise HTTPException(
+                503, "Confirmations are unavailable right now. Nothing was changed; please try again."
+            ) from exc
+        if not locked:
             raise HTTPException(409, "This confirmation is already being processed")
         try:
             state = await ctx.graph.aget_state(config)
@@ -447,7 +455,10 @@ def create_app(
             ctx.tracer.flush()
             state = await ctx.graph.aget_state(config)
         finally:
-            await ctx.redis.delete(lock_key)
+            try:
+                await ctx.redis.delete(lock_key)
+            except RedisError:  # the change may be done already: report that, and let the lock expire
+                log.warning("could not release the confirmation lock", exc_info=True)
 
         if expired:
             raise HTTPException(

@@ -18,10 +18,14 @@ CREATE TABLE IF NOT EXISTS conversations (
     batch_through       BIGINT,
     lease_id            TEXT,
     lease_until         TIMESTAMPTZ,
-    -- After a failed summary: do not try again before this many turns are uncovered.
-    summary_retry_turns INTEGER NOT NULL DEFAULT 0,
     UNIQUE (id, user_id)
 );
+-- Added later: CREATE TABLE IF NOT EXISTS does not change a table that is already there.
+ALTER TABLE conversations
+    -- After a failed summary: do not try again before this many turns are uncovered.
+    ADD COLUMN IF NOT EXISTS summary_retry_turns INTEGER NOT NULL DEFAULT 0,
+    -- Answers in a row the extraction could not use; each one halves the next batch.
+    ADD COLUMN IF NOT EXISTS unusable_answers INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, last_active_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_due ON conversations(extract_after) WHERE extract_after IS NOT NULL;
 

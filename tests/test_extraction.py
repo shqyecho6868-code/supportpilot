@@ -171,25 +171,74 @@ async def test_crash_loop_backs_off(pool):
     assert leases == [100, 200, 400, 800]
 
 
-async def test_outage_is_retried_forever_but_unusable_answers_are_parked(pool):
-    async def attempts(error, n, said):
-        class Fails(FakeLongTermMemory):
-            async def remember(self, *args):
-                raise error
+async def _force(extractor, rounds):
+    """Run the extractor without waiting for its backoff. Returns the number of attempts."""
+    done = 0
+    for _ in range(rounds):
+        await query("UPDATE conversations SET extract_after = now() WHERE extract_after IS NOT NULL")
+        done += await _drain(extractor)
+    return done
 
-        store, extractor = _extractor(pool, Fails({}))
-        await _say(store, "s", said)
-        done = 0
-        for _ in range(n):
-            await query("UPDATE conversations SET extract_after = now() WHERE extract_after IS NOT NULL")
-            done += await _drain(extractor)
-        [row] = await query("SELECT extract_after IS NULL AS parked, extracted_through FROM conversations")
-        return done, row["parked"], row["extracted_through"]
 
-    wrapped = RuntimeError("mem0 wraps it")
-    wrapped.__cause__ = UnusableExtraction("refusal")
-    assert await attempts(wrapped, 10, "a") == (MAX_UNUSABLE, True, 0)  # not marked as extracted
-    assert await attempts(RuntimeError("503"), 10, "b") == (10, False, 0)  # and a new message revived it
+async def test_outage_is_retried_for_as_long_as_it_takes(pool):
+    memory = FailsWith({}, [RuntimeError("503")] * 20)
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", "a")
+    assert await _force(extractor, 20) == 20
+    assert _texts(memory) == []
+    await _force(extractor, 1)
+    assert _texts(memory) == ["a"]
+
+
+class FailsWith(FakeLongTermMemory):
+    """Raises the given errors first; always answers unusably when a message says "poison"."""
+
+    def __init__(self, memories, errors=()):
+        super().__init__(memories)
+        self.errors = list(errors)
+        self.calls = 0
+
+    async def remember(self, user_id, messages, metadata):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        if any("poison" in m["content"] for m in messages):
+            wrapped = RuntimeError("mem0 wraps it")
+            wrapped.__cause__ = UnusableExtraction("refusal")
+            raise wrapped
+        await super().remember(user_id, messages, metadata)
+
+
+async def test_unusable_answer_costs_one_turn_not_the_conversation(pool):
+    """Regression: the pinned batch failed forever and nothing said later was extracted."""
+    memory = FailsWith({})
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", *"abc", "poison", *"def")
+    await _force(extractor, 40)
+    assert _texts(memory) == list("abcdef")
+    [row] = await query("SELECT extract_after, batch_through, unusable_answers FROM conversations")
+    assert row == {"extract_after": None, "batch_through": None, "unusable_answers": 0}
+
+
+async def test_new_messages_do_not_buy_more_attempts_on_an_unusable_turn(pool):
+    memory = FailsWith({})
+    store, extractor = _extractor(pool, memory, max_turns=1)
+    await _say(store, "s", "poison")
+    for i in range(MAX_UNUSABLE):
+        await _force(extractor, 1)
+        await _say(store, "s", f"good {i}")
+    await _force(extractor, 10)
+    assert _texts(memory) == [f"good {i}" for i in range(MAX_UNUSABLE)]
+    assert memory.calls == 2 * MAX_UNUSABLE
+
+
+async def test_outages_do_not_count_as_unusable_answers(pool):
+    """Regression: one cut-off answer after an outage was enough to give up."""
+    memory = FailsWith({}, [RuntimeError("503")] * MAX_UNUSABLE + [UnusableExtraction("max_tokens")])
+    store, extractor = _extractor(pool, memory)
+    await _say(store, "s", "a")
+    await _force(extractor, MAX_UNUSABLE + 2)
+    assert _texts(memory) == ["a"]
 
 
 async def test_turn_that_arrives_while_the_position_is_saved_stays_due(pool):
@@ -433,6 +482,9 @@ async def test_mem0_batches_can_be_found_listed_and_forgotten(pool, tmp_path):
         ('{"memory": [{"text": "Lives in Toronto"}]}', "refusal"),
         ('{"facts": []}', "end_turn"),
         ("[]", "end_turn"),
+        ('{"memory": {}}', "end_turn"),
+        ('{"memory": ["Lives in Toronto"]}', "end_turn"),
+        ('{"memory": [{"fact": "Lives in Toronto"}]}', "end_turn"),
     ],
 )
 def test_unusable_extraction_is_an_error(text, stop_reason):
