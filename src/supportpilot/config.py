@@ -54,6 +54,21 @@ class Settings(BaseSettings):
     # Human-in-the-loop: a pending confirmation expires after this many seconds.
     confirmation_ttl_seconds: int = 900
 
+    # The payment provider and the carrier: MCP servers in another process (supportpilot-commerce).
+    commerce_url: str = "http://localhost:8100"
+    commerce_timeout_seconds: float = 5.0
+    # Refunds the assistant may make on its own (policy.py); anything above goes to a human.
+    refund_limit_cents: int = 10_000
+    refund_customer_limit_cents: int = 20_000  # per customer in 30 days
+    # After this many refunds in a row without an answer from the provider, none is started for a while.
+    refund_breaker_failures: int = 3
+    refund_breaker_seconds: float = 300.0
+    # A change whose sender died is picked up after this time (executor.py).
+    action_lease_seconds: float = 30.0
+
+    # Messages one customer may send per minute; more get a 429 before any model call. 0 disables it.
+    rate_limit_per_minute: int = 10
+
     # Agentic RAG: decide whether to retrieve, grade the passages, rewrite and search again
     # (at most agentic_rag_max_rewrites extra rounds). Off by default: see docs/eval-report.md.
     agentic_rag: bool = False

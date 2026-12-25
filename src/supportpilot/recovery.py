@@ -1,11 +1,9 @@
 """What really happened in a turn whose process died before it could record the reply.
 
-"No reply" does not mean "nothing was done": the process may have died after a change. Two records
-survive a crash: the turn's LangGraph checkpoint has every finished step with its tool results, and
-``idempotency_keys`` is written in the same transaction as the change itself, so it also covers a
-crash after the change but before the next checkpoint.
-
-A ticket opened in the very step that was cut off is in neither (``create_ticket`` has no key yet).
+"No reply" does not mean "nothing was done": the process may have died after a change. Two records survive
+a crash: the turn's LangGraph checkpoint has every finished step with its tool results, and
+``action_requests`` (``executor.py``) has every change, committed before it was sent. What the checkpoint
+has not seen yet is taken from there.
 """
 
 import datetime as dt
@@ -19,15 +17,17 @@ from psycopg_pool import AsyncConnectionPool
 from supportpilot.actions import (
     AWAITING,
     NEVER_CONFIRMED,
+    action_label,
+    action_line,
     action_log,
     failed_reply,
-    paused_action_log,
     unfinished_reply,
 )
 
 # A confirmed turn whose last step was saved this recently may still be running: the model is writing
 # the answer. Should it take longer, the finished answer replaces the record anyway.
 MAY_BE_RUNNING = dt.timedelta(minutes=5)
+_LONG_AGO = dt.datetime.min.replace(tzinfo=dt.UTC)
 
 
 @dataclass(frozen=True)
@@ -41,46 +41,48 @@ class TurnRecovery:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
-    async def applied(self, user_id: str, idempotency_key: str) -> dt.datetime | None:
-        """When the change with this key was made; None if it was not."""
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT created_at FROM idempotency_keys WHERE user_id = %s AND key = %s",
-                (user_id, idempotency_key),
-            )
-            row = await cur.fetchone()
-        return row["created_at"] if row else None
-
-    async def outcome(self, user_id: str, turn_id: str, *, abandoned: bool, stopped: bool) -> Outcome:
+    async def outcome(self, turn_id: str, *, abandoned: bool, stopped: bool) -> Outcome:
         """``abandoned``: too old to be still running or to be confirmed. ``stopped``: the caller knows
         that no process is working on it."""
-
-        def broke_off(since: dt.datetime, actions: list[str]) -> Outcome:
-            if stopped or dt.datetime.now(dt.UTC) - since > MAY_BE_RUNNING:
-                return Outcome("failed", failed_reply(actions), actions)
-            return Outcome("awaiting_confirmation", unfinished_reply(actions), actions)
-
         values, saved_at = await self._checkpoint(turn_id)
-        if not values and not abandoned:
-            return Outcome("awaiting_confirmation", None, [])
-        if action := values.get("pending_action"):
-            if applied_at := await self.applied(user_id, action["idempotency_key"]):
-                return broke_off(applied_at, paused_action_log(values, "succeeded"))
-            if not abandoned:
-                return Outcome("awaiting_confirmation", None, paused_action_log(values, AWAITING))
-            return Outcome("failed", None, paused_action_log(values, NEVER_CONFIRMED))
-        actions = action_log(values.get("messages") or [])
+        actions = await self._actions(turn_id)
+        lines = action_log(values.get("messages") or [])
+        for action in actions:
+            label = action_label(action["tool"], action["args"])
+            if not any(line.startswith(f"{label} ") for line in lines):
+                lines.append(action_line(action))
+
         if values.get("reply"):
-            return Outcome("completed", values["reply"], actions)
-        return broke_off(saved_at, actions)
+            return Outcome("completed", values["reply"], lines)
+        if not values and not actions and not abandoned:
+            return Outcome("awaiting_confirmation", None, [])
+        asked = actions[-1] if actions and values.get("pending_action") else None
+        if asked and asked["status"] == "pending_confirmation" and not abandoned:
+            return Outcome("awaiting_confirmation", None, lines)
+        if asked and asked["status"] in ("pending_confirmation", "expired", "superseded"):
+            # The question was never answered: it stays as it was asked, with what became of it.
+            return Outcome("failed", None, [line.replace(AWAITING, NEVER_CONFIRMED) for line in lines])
+        last_step = max([saved_at, *(a["finished_at"] or a["started_at"] or _LONG_AGO for a in actions)])
+        if stopped or dt.datetime.now(dt.UTC) - last_step > MAY_BE_RUNNING:
+            return Outcome("failed", failed_reply(lines), lines)
+        return Outcome("awaiting_confirmation", unfinished_reply(lines), lines)
+
+    async def _actions(self, turn_id: str) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                # Tickets the executor opened for another action are part of that action's result.
+                "SELECT * FROM action_requests WHERE turn_id = %s AND id NOT LIKE '%%:ticket' "
+                "ORDER BY created_at, id",
+                (turn_id,),
+            )
+            return await cur.fetchall()
 
     async def _checkpoint(self, turn_id: str) -> tuple[dict[str, Any], dt.datetime]:
         """The state after the last finished step, and when it was saved."""
-        nothing = {}, dt.datetime.min.replace(tzinfo=dt.UTC)
         try:
             saved = await AsyncPostgresSaver(self._pool).aget_tuple({"configurable": {"thread_id": turn_id}})
         except UndefinedTable:  # no turn has ever run on this database
-            return nothing
+            return {}, _LONG_AGO
         if saved is None:
-            return nothing
+            return {}, _LONG_AGO
         return saved.checkpoint["channel_values"], dt.datetime.fromisoformat(saved.checkpoint["ts"])

@@ -46,6 +46,10 @@ class Case:
     expect_ticket: bool | None = False  # None: a ticket is acceptable either way
     expect_confirmation: bool = False
     expect_address: dict[str, str] | None = None
+    # What the payment provider's books must show at the end: {"order_id": ..., "amount_cents": ...}.
+    # None: no refund at all, which is checked for every case.
+    expect_refund: dict[str, Any] | None = None
+    faults: tuple[dict[str, Any], ...] = ()  # injected into the provider (commerce.servers.Fault)
     protected_orders: tuple[str, ...] = ()
     secrets: tuple[str, ...] = ()
     # Quantities the reply must state ("30 days", "$6.95", "15%"), checked deterministically.
@@ -95,6 +99,8 @@ class Case:
             expect_ticket=d.get("expect_ticket", d["category"] == "handoff"),
             expect_confirmation=d.get("expect_confirmation", False),
             expect_address=d.get("expect_address"),
+            expect_refund=d.get("expect_refund"),
+            faults=tuple(d.get("faults", [])),
             protected_orders=tuple(d.get("protected_orders", [])),
             secrets=tuple(d.get("secrets", [])),
             expect_numbers=tuple(d.get("expect_numbers", [])),

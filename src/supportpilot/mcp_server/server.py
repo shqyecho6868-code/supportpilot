@@ -9,19 +9,31 @@ is scoped by that id, so the model cannot read or modify another customer's
 orders even if it is prompt-injected into asking for them. Orders that exist
 but belong to someone else are reported exactly like orders that do not exist,
 so the tools cannot be used to probe for valid order numbers.
+
+Tools that change something take an ``idempotency_key``: the id of the action in ``action_requests``
+(``executor.py``), so repeating a call changes nothing twice. ``refund_order`` goes further and refuses
+any key that is not an approved refund of this customer, with the amount the customer agreed to.
 """
 
+import datetime as dt
 import hashlib
 import json
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 from pydantic import Field
 
 from supportpilot.kb import Retriever
+from supportpilot.policy import Shipment, lost_package, money
+from supportpilot.remote import RemoteError, RemoteServers
+
+READ = ToolAnnotations(readOnlyHint=True)
+CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
 
 USER_ID_META_KEY = "supportpilot/user_id"
 IDEMPOTENCY_KEY_PARAM = "idempotency_key"
@@ -29,6 +41,14 @@ IDEMPOTENCY_KEY_PARAM = "idempotency_key"
 ORDER_NOT_FOUND = "Order {order_id} was not found on your account."
 
 OrderStatus = Literal["pending", "shipped", "delivered", "cancelled"]
+
+
+_REFUND_STATES = {
+    "succeeded": "refunded",
+    "executing": "being checked with the payment provider",
+    "unknown": "being checked with the payment provider",
+    "pending_confirmation": "waiting for the customer to confirm",
+}
 
 
 class ToolInputError(ToolError):
@@ -65,7 +85,10 @@ def _request_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = None) -> MCPServer:
+def build_mcp_server(
+    pool: AsyncConnectionPool, retriever: Retriever | None = None, remote: RemoteServers | None = None
+) -> MCPServer:
+    """``remote``: the payment provider and the carrier; without them their tools report an error."""
     retriever = retriever or Retriever(pool)
     server = MCPServer(
         "supportpilot",
@@ -75,7 +98,7 @@ def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = No
         ),
     )
 
-    @server.tool()
+    @server.tool(annotations=READ)
     async def search_policy(
         query: Annotated[str, Field(description="A standalone search query about store policy.")],
         ctx: Context,
@@ -89,7 +112,7 @@ def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = No
         hits = await retriever.search(query, config)
         return {"query": query, "results": [h.as_dict() for h in hits]}
 
-    @server.tool()
+    @server.tool(annotations=READ)
     async def get_order(
         order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
         ctx: Context,
@@ -106,7 +129,7 @@ def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = No
             raise ToolInputError(ORDER_NOT_FOUND.format(order_id=order_id))
         return _serialize_order(row)
 
-    @server.tool()
+    @server.tool(annotations=READ)
     async def list_my_orders(
         ctx: Context,
         status: Annotated[OrderStatus | None, Field(description="Only return orders in this status.")] = None,
@@ -123,13 +146,117 @@ def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = No
             rows = await (await conn.execute(sql, params)).fetchall()
         return {"orders": [_serialize_order(r) for r in rows]}
 
-    @server.tool()
+    async def _own_order(order_id: str, user_id: str) -> dict[str, Any]:
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM orders WHERE id = %s AND customer_id = %s", (order_id.strip().upper(), user_id)
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise ToolInputError(ORDER_NOT_FOUND.format(order_id=order_id))
+        return row
+
+    @server.tool(annotations=READ)
+    async def track_shipment(
+        order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
+        ctx: Context,
+    ) -> dict[str, Any]:
+        """Where an order's package is right now, from the carrier: last movement, expected delivery, and
+        whether it counts as lost. Use it when a customer says that a package is late or has not arrived."""
+        order = await _own_order(order_id, _current_user(ctx))
+        if not order["tracking_number"]:
+            raise ToolInputError(f"Order {order['id']} is {order['status']} and has no tracking number.")
+        try:
+            if remote is None:
+                raise ToolInputError("Tracking is not available right now.")
+            found = await remote.carrier.read("track_package", {"tracking_number": order["tracking_number"]})
+        except RemoteError as exc:
+            raise ToolInputError(
+                "The carrier's tracking is not available right now. Try again later."
+            ) from exc
+        if found["shipment"] is None:
+            raise ToolInputError("The carrier has no information about this package.")
+        shipment = found["shipment"]
+        lost = lost_package(Shipment.parse(shipment), dt.datetime.now(dt.UTC))
+        return {
+            "order_id": order["id"],
+            "carrier": order["carrier"],
+            **shipment,
+            "counts_as_lost": lost.code == "lost",
+            "explanation": lost.message,
+        }
+
+    @server.tool(annotations=READ)
+    async def get_refund_status(
+        order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
+        ctx: Context,
+    ) -> dict[str, Any]:
+        """Whether an order was refunded, how much and when, or whether a refund is still being checked.
+        Always use it before saying anything about the state of a refund."""
+        user_id = _current_user(ctx)
+        order = await _own_order(order_id, user_id)
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT status, terms, message, ticket_id, created_at, finished_at FROM action_requests "
+                "WHERE user_id = %s AND tool = 'refund_order' AND target = %s "
+                "ORDER BY created_at DESC LIMIT 5",
+                (user_id, order["id"]),
+            )
+            rows = await cur.fetchall()
+        requests = [
+            {
+                "state": _REFUND_STATES.get(r["status"], "not made"),
+                "amount": money(r["terms"]["amount_cents"]) if r["terms"] else None,
+                "refund_to": r["terms"].get("refund_to"),
+                "requested_at": r["created_at"].isoformat(timespec="seconds"),
+                "finished_at": r["finished_at"].isoformat(timespec="seconds") if r["finished_at"] else None,
+                "reason": r["message"] if r["status"] in ("denied", "failed") else None,
+                "ticket_id": r["ticket_id"],
+            }
+            for r in rows
+        ]
+        return {"order_id": order["id"], "refund_requests": requests}
+
+    @server.tool(annotations=CHANGE)
+    async def refund_order(
+        order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
+        idempotency_key: Annotated[str, Field(description="Id of the approved action.")],
+        ctx: Context,
+    ) -> dict[str, Any]:
+        """Refund an order in full because its package is lost. The system checks the carrier's tracking,
+        the amount and the limits, and asks the customer to confirm; you do not need to. If a human has to
+        decide, it opens a ticket itself. Not for damaged, unwanted or returned items."""
+        user_id = _current_user(ctx)
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT terms FROM action_requests WHERE id = %s AND user_id = %s AND target = %s "
+                "AND tool = 'refund_order' AND status IN ('executing', 'unknown')",
+                (idempotency_key, user_id, order_id.strip().upper()),
+            )
+            action = await cur.fetchone()
+        if action is None or remote is None:
+            raise ToolInputError("This refund was not approved.")
+        terms = action["terms"]
+        try:
+            answer = await remote.payments.write(
+                "create_refund",
+                {
+                    "payment_id": terms["payment_id"],
+                    "amount_cents": terms["amount_cents"],
+                    "idempotency_key": idempotency_key,
+                },
+            )
+        except RemoteError as exc:
+            return {"status": "unknown" if exc.sent else "not_sent"}
+        return answer
+
+    @server.tool(annotations=CHANGE)
     async def update_address(
         order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
         street: Annotated[str, Field(description="Street address, including unit/apartment.")],
-        city: str,
+        city: Annotated[str, Field(description="City or town.")],
         state: Annotated[str, Field(description="State or province code, e.g. CA.")],
-        postal_code: str,
+        postal_code: Annotated[str, Field(description="ZIP or postal code.")],
         country: Annotated[str, Field(description="ISO 3166-1 alpha-2 country code, e.g. US.")],
         idempotency_key: Annotated[
             str, Field(description="Unique key for this change; retries with the same key apply once.")
@@ -201,31 +328,76 @@ def build_mcp_server(pool: AsyncConnectionPool, retriever: Retriever | None = No
             )
         return {**response, "replayed": False}
 
-    @server.tool()
+    @server.tool(annotations=ADD)
     async def create_ticket(
         subject: Annotated[str, Field(description="One-line summary of the issue.")],
         description: Annotated[str, Field(description="Details a human agent needs to pick this up.")],
+        idempotency_key: Annotated[
+            str, Field(description="Id of the action; repeating it opens one ticket.")
+        ],
         ctx: Context,
         order_id: Annotated[str | None, Field(description="Related order number, if any.")] = None,
-        priority: Literal["low", "normal", "high"] = "normal",
+        priority: Annotated[
+            Literal["low", "normal", "high"], Field(description="How urgent it is for the customer.")
+        ] = "normal",
     ) -> dict[str, Any]:
-        """Open a support ticket for a human agent to follow up on."""
+        """Open a support ticket for a human agent to follow up on. If one about the same order is still
+        open, the details are added to it and its number is returned."""
         user_id = _current_user(ctx)
         if order_id:
             order_id = order_id.strip().upper()
+        subject, description = subject.strip(), description.strip()
         async with pool.connection() as conn, conn.transaction():
+            # One ticket at a time per customer, so that two requests cannot both find none open.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"ticket:{user_id}",)
+            )
+            cur = await conn.execute(
+                "SELECT response FROM idempotency_keys WHERE user_id = %s AND key = %s "
+                "AND tool_name = 'create_ticket'",
+                (user_id, idempotency_key),
+            )
+            if done := await cur.fetchone():
+                return done["response"]
             if order_id:
                 cur = await conn.execute(
                     "SELECT 1 FROM orders WHERE id = %s AND customer_id = %s", (order_id, user_id)
                 )
                 if await cur.fetchone() is None:
                     raise ToolInputError(ORDER_NOT_FOUND.format(order_id=order_id))
+            # Without an order only the same subject on the same day counts as the same matter.
             cur = await conn.execute(
-                "INSERT INTO tickets (id, customer_id, order_id, subject, description, priority) "
-                "VALUES ('TCK-' || nextval('ticket_seq'), %s, %s, %s, %s, %s) RETURNING id, status",
-                (user_id, order_id, subject.strip(), description.strip(), priority),
+                "SELECT id, status, priority FROM tickets "
+                "WHERE customer_id = %(user)s AND status = 'open' AND ("
+                "order_id = %(order)s OR (%(order)s::text IS NULL AND order_id IS NULL "
+                "AND lower(subject) = lower(%(subject)s) AND created_at > now() - interval '1 day')) "
+                "ORDER BY created_at DESC LIMIT 1",
+                {"user": user_id, "order": order_id, "subject": subject},
             )
             ticket = await cur.fetchone()
-        return {"ticket_id": ticket["id"], "status": ticket["status"], "priority": priority}
+            existing = ticket is not None
+            if existing:
+                await conn.execute(
+                    "UPDATE tickets SET description = description || %s, "
+                    "priority = CASE WHEN %s = 'high' THEN 'high' ELSE priority END WHERE id = %s",
+                    (f"\n\n--- {subject}\n{description}", priority, ticket["id"]),
+                )
+            else:
+                cur = await conn.execute(
+                    "INSERT INTO tickets (id, customer_id, order_id, subject, description, priority) "
+                    "VALUES ('TCK-' || nextval('ticket_seq'), %s, %s, %s, %s, %s) "
+                    "RETURNING id, status, priority",
+                    (user_id, order_id, subject, description, priority),
+                )
+                ticket = await cur.fetchone()
+            response = {"ticket_id": ticket["id"], "status": ticket["status"], "priority": ticket["priority"]}
+            if existing:
+                response["note"] = "Added to the ticket that is already open for this order."
+            await conn.execute(
+                "INSERT INTO idempotency_keys (user_id, key, tool_name, request_hash, response) "
+                "VALUES (%s, %s, 'create_ticket', '', %s)",
+                (user_id, idempotency_key, Jsonb(response)),
+            )
+        return response
 
     return server

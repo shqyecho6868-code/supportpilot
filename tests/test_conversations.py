@@ -7,7 +7,7 @@ from redis.asyncio import Redis
 
 from supportpilot.actions import FAILED_REPLY
 from supportpilot.conversations import NO_REPLY, ConversationStore, SessionOwnershipError
-from supportpilot.db import ensure_conversation_schema
+from supportpilot.db import ensure_schema
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.memory import ConversationMemory
 from tests.conftest import (
@@ -320,8 +320,8 @@ async def test_table_from_an_earlier_version_gets_the_new_columns(pool):
     """Regression: CREATE TABLE IF NOT EXISTS left them out, and summaries silently stopped."""
     new = "summary_retry_turns, unusable_answers"
     await query("ALTER TABLE conversations DROP COLUMN summary_retry_turns, DROP COLUMN unusable_answers")
-    await ensure_conversation_schema(pool)
-    await ensure_conversation_schema(pool)
+    await ensure_schema(pool)
+    await ensure_schema(pool)
     await ConversationStore(pool).begin_turn("s", ALICE, "t", "hello")
     assert await query(f"SELECT {new} FROM conversations") == [
         {"summary_retry_turns": 0, "unusable_answers": 0}

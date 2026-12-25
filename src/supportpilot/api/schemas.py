@@ -86,3 +86,19 @@ class CustomerMemory(BaseModel):
     facts: list[CustomerFact]  # outdated ones have ``invalid_at``
     daily_notes: list[DailyNote]
     memories: list[dict]
+
+
+class ActionInfo(BaseModel):
+    id: str
+    tool: str
+    target: str
+    status: str
+    summary: str | None
+    message: str | None
+    ticket_id: str | None
+    created_at: dt.datetime
+    finished_at: dt.datetime | None
+
+
+class ActionPage(BaseModel):
+    actions: list[ActionInfo]

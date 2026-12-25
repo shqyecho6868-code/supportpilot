@@ -512,7 +512,7 @@ def _first_batch(turns: list[Turn], size: int) -> list[Turn]:
 
 async def _main(args: argparse.Namespace) -> int:
     from supportpilot.config import get_settings
-    from supportpilot.db import create_pool, ensure_conversation_schema
+    from supportpilot.db import create_pool, ensure_schema
     from supportpilot.llm import build_llm
     from supportpilot.llm.usage import PROCESS_METER
     from supportpilot.observability import configure_tracing
@@ -528,7 +528,7 @@ async def _main(args: argparse.Namespace) -> int:
     pool = create_pool(settings.database_url)
     await pool.open(wait=True)
     try:
-        await ensure_conversation_schema(pool)
+        await ensure_schema(pool)
         store = ConversationStore(pool, settle_seconds=settings.settle_seconds)
         report = await DailyJob(pool, store, build_llm(settings)).run(day=args.date, user_id=args.user)
     finally:

@@ -164,6 +164,7 @@ async def extract_idle(ctx) -> None:
 
 async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
     from supportpilot.api.app import create_app
+    from supportpilot.commerce.servers import in_process
 
     base = get_settings()
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d%H%M%S")
@@ -180,6 +181,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
             "mem0_history_db": f".mem0/bench-{variant}-{stamp}.db",
             "langfuse_enabled": False,
             "conversation_token_limit": 0,
+            "rate_limit_per_minute": 0,
             **VARIANTS[variant],
         }
     )
@@ -192,7 +194,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
         workload, scenarios = workload[:limit], scenarios[:limit]
     workload += [(s["id"], _customer(s["id"]), s["messages"]) for s in scenarios]
 
-    app = create_app(settings)
+    app = create_app(settings, remote=in_process()[1])
     turns: list[dict[str, Any]] = []
     async with app.router.lifespan_context(app):
         ctx = app.state.ctx

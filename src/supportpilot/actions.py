@@ -1,9 +1,15 @@
 """The record of what a turn really did, built from its tool calls and never from the model's words."""
 
+import json
 from typing import Any
 
 # How to tell a customer that a tool which changes something has run.
-_CHANGES = {"update_address": "the shipping address was changed", "create_ticket": "a ticket was opened"}
+_CHANGES = {
+    "update_address": "the shipping address was changed",
+    "refund_order": "the order was refunded",
+    "create_ticket": "a ticket was opened",
+}
+UNKNOWN = "UNKNOWN: the request was sent, but its result is not known yet; the system is checking"
 
 FAILED_REPLY = "Something went wrong and this request was not finished. Please try again."
 
@@ -33,10 +39,48 @@ def action_log(messages: list[dict[str, Any]]) -> list[str]:
                     outcome = "FAILED: " + block["content"].removeprefix(
                         f"Error executing tool {call['name']}: "
                     )
+                elif result_status(block["content"]) == "unknown":
+                    outcome = UNKNOWN
                 else:
                     outcome = "succeeded"
                 log.append(f"{call['name']}({describe_args(call['input'])}) {outcome[:200]}")
     return log
+
+
+def result_status(content: str) -> str | None:
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return None
+    return data.get("status") if isinstance(data, dict) else None
+
+
+def action_label(tool: str, args: dict[str, Any]) -> str:
+    return f"{tool}({describe_args(args)})"
+
+
+def action_line(action: dict[str, Any]) -> str:
+    """The log line for a row of ``action_requests``."""
+    status = action["status"]
+    if status == "succeeded":
+        outcome = "succeeded"
+    elif status in ("approved", "executing", "unknown"):
+        outcome = UNKNOWN
+    elif status in ("proposed", "pending_confirmation"):
+        outcome = AWAITING
+    elif status == "expired":
+        outcome = NEVER_CONFIRMED
+    elif status == "superseded":
+        outcome = REPLACED
+    else:
+        outcome = f"FAILED: {action['message'] or status}"[:200]
+    return f"{action_label(action['tool'], action['args'])} {outcome}"
+
+
+def resolve_lines(lines: list[str], action: dict[str, Any]) -> list[str]:
+    """The same log with the now known result of ``action``."""
+    label = action_label(action["tool"], action["args"])
+    return [action_line(action) if line == f"{label} {UNKNOWN}" else line for line in lines]
 
 
 def paused_action_log(values: dict[str, Any], outcome: str) -> list[str]:
@@ -50,6 +94,11 @@ def paused_action_log(values: dict[str, Any], outcome: str) -> list[str]:
 
 AWAITING = "is awaiting the customer's confirmation; it has NOT been applied"
 NEVER_CONFIRMED = "was never confirmed by the customer; it has NOT been applied"
+REPLACED = "was replaced by a newer request; it has NOT been applied"
+
+
+def being_checked(actions: list[str]) -> bool:
+    return any(a.endswith(UNKNOWN) for a in actions)
 
 
 def changes_made(actions: list[str]) -> list[str]:
@@ -61,15 +110,18 @@ def changes_made(actions: list[str]) -> list[str]:
     ]
 
 
+_CHECKING = "your request was sent and its result is still being checked"
+
+
 def unfinished_reply(actions: list[str]) -> str:
     """Shown while the answer to a confirmation may still be on its way."""
-    done = " and ".join(changes_made(actions))
+    done = " and ".join([*changes_made(actions), *([_CHECKING] if being_checked(actions) else [])])
     return f"{done[0].upper()}{done[1:]}. " * bool(done) + "The rest of this answer is still being written."
 
 
 def failed_reply(actions: list[str]) -> str:
     """The reply stored for a turn that broke off. It must not ask to repeat what is already done."""
-    done = changes_made(actions)
+    done = [*changes_made(actions), *([_CHECKING] if being_checked(actions) else [])]
     if not done:
         return FAILED_REPLY
     return (

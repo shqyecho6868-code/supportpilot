@@ -7,7 +7,8 @@ approve, reject, or skip (leave it pending, e.g. to restart the server and
 confirm later with `/confirm <thread_id> approve`).
 
 Earlier conversations: `/sessions` lists them, `/history [session_id]` prints one, `/search <words>`
-searches them, `/open <session_id>` continues one. `/memory` shows what is remembered about you.
+searches them, `/open <session_id>` continues one. `/memory` shows what is remembered about you,
+`/actions` what was changed for you and what became of it.
 """
 
 import argparse
@@ -80,6 +81,10 @@ def show(client: httpx.Client, user: str, command: str, arg: str, session: str) 
         resp = client.get("/sessions/search", params={"q": arg}, headers=headers)
         for h in resp.raise_for_status().json()["hits"]:
             print(f"{h['created_at'][:16]}  {h['session_id']}  {h['role']}: {h['content'][:150]}")
+    elif command == "/actions":
+        for a in client.get("/actions", headers=headers).raise_for_status().json()["actions"]:
+            note = a["summary"] or a["message"] or ""
+            print(f"{a['created_at'][:16]}  {a['tool']} {a['target']}: {a['status']}  {note}")
     elif command == "/memory":
         print(json.dumps(client.get("/memory", headers=headers).raise_for_status().json(), indent=2))
     else:
@@ -104,7 +109,7 @@ def main() -> None:
     session = args.session or uuid.uuid4().hex[:12]
     print(
         f"user={args.user} session={session}  (commands: /sessions, /history, /search, /open, /memory, "
-        "/confirm <thread_id> approve|reject, /quit)"
+        "/actions, /confirm <thread_id> approve|reject, /quit)"
     )
 
     with httpx.Client(base_url=args.url, timeout=120) as client:
@@ -122,7 +127,7 @@ def main() -> None:
                 session = arg.strip()
                 print(f"now in session {session}")
                 continue
-            if command in ("/sessions", "/history", "/search", "/memory"):
+            if command in ("/sessions", "/history", "/search", "/memory", "/actions"):
                 try:
                     show(client, args.user, command, arg.strip(), session)
                 except httpx.HTTPStatusError as exc:
@@ -139,10 +144,10 @@ def main() -> None:
             print("bot> ", end="", flush=True)
             confirmation = stream_chat(client, args.user, session, message)
             if confirmation:
-                print("\n[confirmation required]")
-                print(f"  order:   {confirmation['order_id']}")
-                print(f"  current: {format_address(confirmation['current_address'])}")
-                print(f"  new:     {format_address(confirmation['new_address'])}")
+                print(f"\n[confirmation required] {confirmation['message']}")
+                for label in ("current_address", "new_address", "amount", "refund_to", "reason"):
+                    if label in confirmation:
+                        print(f"  {label.replace('_', ' ')}: {format_address(confirmation[label])}")
                 print(f"  expires: {confirmation.get('expires_at')}")
                 print(f"  thread:  {confirmation['thread_id']}")
                 choice = input("approve / reject / skip? ").strip().lower()

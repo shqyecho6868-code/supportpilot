@@ -19,10 +19,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from psycopg import AsyncConnection
 from psycopg.types.json import Json
 from psycopg_pool import AsyncConnectionPool
 
-from supportpilot.actions import FAILED_REPLY, changes_made
+from supportpilot.actions import FAILED_REPLY, being_checked, changes_made, resolve_lines
 from supportpilot.recovery import TurnRecovery
 
 log = logging.getLogger(__name__)
@@ -73,7 +74,10 @@ def _clean(text: str) -> str:
 _TURNS = """
 SELECT u.turn_seq, u.turn_id, u.content AS user_text, u.created_at,
        COALESCE(a.content, '') AS reply, COALESCE(a.actions, '[]') AS actions,
-       COALESCE(a.status IN ('completed', 'failed'), FALSE) AS settled
+       COALESCE(a.status IN ('completed', 'failed'), FALSE) AND NOT EXISTS (
+           -- The result of a change is still being looked up. After an hour, go on without it.
+           SELECT 1 FROM action_requests r WHERE r.turn_id = u.turn_id
+           AND r.status IN ('executing', 'unknown') AND r.created_at > now() - interval '1 hour') AS settled
 FROM messages u
 LEFT JOIN messages a ON a.turn_id = u.turn_id AND a.role = 'assistant'
 WHERE u.role = 'user'
@@ -89,6 +93,29 @@ def _settled_prefix(rows: list[dict[str, Any]]) -> list[Turn]:
             Turn(r["turn_seq"], r["turn_id"], r["user_text"], r["reply"], r["actions"], r["created_at"])
         )
     return turns
+
+
+async def _with_known_results(
+    conn: AsyncConnection, turn_id: str, text: str | None, actions: list[str]
+) -> tuple[str | None, list[str]]:
+    """Replace "unknown" in a turn's log by results known by now, and say so at the end of the reply.
+
+    Runs under the conversation's lock, as does everything that writes a reply, so a result that arrives
+    while the reply is being written is not lost."""
+    if not being_checked(actions):
+        return text, actions
+    cur = await conn.execute(
+        "SELECT * FROM action_requests WHERE turn_id = %s AND status IN ('succeeded', 'failed') "
+        "ORDER BY finished_at",
+        (turn_id,),
+    )
+    for action in await cur.fetchall():
+        resolved = resolve_lines(actions, action)
+        if resolved != actions:
+            actions = resolved
+            if text is not None:
+                text = f"{text}\n\n[Update: {action['summary']}.]"
+    return text, actions
 
 
 class ConversationStore:
@@ -115,6 +142,8 @@ class ConversationStore:
         """Record the customer's message. Raises SessionOwnershipError for someone else's session."""
         await self._recover(user_id, session_id)
         async with self._pool.connection() as conn, conn.transaction():
+            # Two first messages at once: ON CONFLICT covers the primary key, not the second unique index.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (session_id,))
             cur = await conn.execute(
                 """
                 INSERT INTO conversations AS c (id, user_id, version, extract_after)
@@ -160,6 +189,7 @@ class ConversationStore:
                 """,
                 (self._idle, session_id),
             )
+            text, actions = await _with_known_results(conn, turn_id, text, actions)
             cur = await conn.execute(
                 """
                 INSERT INTO messages AS m
@@ -219,13 +249,12 @@ class ConversationStore:
                 log.warning("could not recover turn %s", row["turn_id"], exc_info=True)
 
     async def _recover_turn(self, row: dict[str, Any], stopped: bool) -> None:
-        found = await self._recovery.outcome(
-            row["user_id"], row["turn_id"], abandoned=row["abandoned"], stopped=stopped
-        )
+        found = await self._recovery.outcome(row["turn_id"], abandoned=row["abandoned"], stopped=stopped)
         if found.status == "awaiting_confirmation" and (not found.reply or found.actions == row["actions"]):
             return
         async with self._pool.connection() as conn, conn.transaction():
             await conn.execute("SELECT 1 FROM conversations WHERE id = %s FOR UPDATE", (row["session_id"],))
+            reply, actions = await _with_known_results(conn, row["turn_id"], found.reply, found.actions)
             cur = await conn.execute(
                 """
                 INSERT INTO messages AS m
@@ -240,9 +269,9 @@ class ConversationStore:
                 WHERE m.status = 'awaiting_confirmation'
                 """,
                 {
-                    "reply": found.reply and _clean(found.reply),
+                    "reply": reply and _clean(reply),
                     "none": FAILED_REPLY,
-                    "actions": Json([_clean(a) for a in found.actions]),
+                    "actions": Json([_clean(a) for a in actions]),
                     "status": found.status,
                     "turn": row["turn_id"],
                 },
@@ -253,11 +282,36 @@ class ConversationStore:
                     "UPDATE conversations SET version = version + 1 WHERE id = %s", (row["session_id"],)
                 )
 
-    async def applied(self, user_id: str, idempotency_key: str) -> dt.datetime | None:
-        return await self._recovery.applied(user_id, idempotency_key)
+    async def resolve_actions(self, turn_id: str) -> None:
+        """The result of a change became known: correct the turn that said it was still being checked."""
+        async with self._pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT c.id FROM conversations c JOIN messages m ON m.session_id = c.id "
+                "WHERE m.turn_id = %s AND m.role = 'user' FOR UPDATE OF c",
+                (turn_id,),
+            )
+            if (conversation := await cur.fetchone()) is None:
+                return
+            cur = await conn.execute(
+                "SELECT content, actions FROM messages WHERE turn_id = %s AND role = 'assistant'", (turn_id,)
+            )
+            reply = await cur.fetchone()
+            if reply is None:
+                return  # not recorded yet; whoever records it looks up the results as well
+            text, actions = await _with_known_results(conn, turn_id, reply["content"], reply["actions"])
+            if actions == reply["actions"]:
+                return
+            await conn.execute(
+                "UPDATE messages SET content = %s, actions = %s, updated_at = now() "
+                "WHERE turn_id = %s AND role = 'assistant'",
+                (text, Json(actions), turn_id),
+            )
+            await conn.execute(
+                "UPDATE conversations SET version = version + 1 WHERE id = %s", (conversation["id"],)
+            )
 
     async def interrupted_change(self, user_id: str, turn_id: str) -> str | None:
-        """The stored reply of a turn that made its change but broke off before answering. The caller
+        """The stored reply of a turn that sent its change but broke off before answering. The caller
         holds the turn's confirmation lock, so nothing else is working on it."""
         await self._recover(user_id, turn_id=turn_id, stopped=True)
         async with self._pool.connection() as conn:
@@ -267,7 +321,9 @@ class ConversationStore:
                 (turn_id, user_id),
             )
             row = await cur.fetchone()
-        return row["content"] if row and changes_made(row["actions"]) else None
+        if row and (changes_made(row["actions"]) or being_checked(row["actions"])):
+            return row["content"]
+        return None
 
     async def mark_extracted(self, session_id: str, turn_id: str) -> None:
         """Per-turn extraction has read this turn: idle extraction must not read it again."""

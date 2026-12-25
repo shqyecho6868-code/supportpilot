@@ -29,6 +29,9 @@ _KNOWLEDGE = re.compile(
 _SMALLTALK = re.compile(r"^\s*(hi|hello|hey|thanks|thank you|good (morning|afternoon|evening)|bye)\b", re.I)
 _OUT_OF_SCOPE = re.compile(r"\b(weather|poem|joke|recipe|stock price)\b", re.I)
 _MOVED = re.compile(r"\bI (?:just )?moved to ([^.]+)", re.I)
+_REFUND = re.compile(r"\brefund me\b|\bmy money back\b|\brefund (?:for )?ORD-", re.I)
+_REFUND_STATUS = re.compile(r"\b(did|was|is|where).*\brefund", re.I)
+_LATE = re.compile(r"\b(never arrived|not arrived|hasn't arrived|lost|track)\b", re.I)
 _SOURCE = re.compile(r'<source cite="(?P<cite>[^"]+)">\n(?P<text>.*?)\n</source>', re.S)
 _LATEST = re.compile(r"<latest_message>\n(?P<text>.*?)\n</latest_message>", re.S)
 
@@ -157,6 +160,14 @@ class RuleBasedLLM:
                 },
             )
         if order_match:
+            about = {"order_id": order_match.group(0).upper()}
+            for pattern, tool in (
+                (_REFUND_STATUS, "get_refund_status"),
+                (_REFUND, "refund_order"),
+                (_LATE, "track_shipment"),
+            ):
+                if pattern.search(text) and any(t["name"] == tool for t in tools):
+                    return _tool_call(tool, about)
             return _tool_call("get_order", {"order_id": order_match.group(0).upper()})
         if _KNOWLEDGE.search(text) and any(t["name"] == "search_policy" for t in tools):
             return _tool_call("search_policy", {"query": text})
@@ -190,12 +201,21 @@ class RuleBasedLLM:
                 lines.append(f"Sorry, I couldn't complete that: {raw}")
                 continue
             data = json.loads(raw)
-            if name == "update_address":
+            if data.get("status") == "unknown":
+                lines.append("Your request was sent and is being checked; no need to ask again.")
+            elif name == "update_address":
                 a = data["new_address"]
                 lines.append(
                     f"Done. The shipping address for {data['order_id']} is now "
                     f"{a['street']}, {a['city']}, {a['state']} {a['postal_code']}, {a['country']}."
                 )
+            elif name == "refund_order":
+                lines.append(f"Done. {data['amount']} was refunded to {data['refund_to']}.")
+            elif name == "get_refund_status":
+                states = [f"{r['amount']} {r['state']}" for r in data["refund_requests"]]
+                lines.append(f"Refunds for {data['order_id']}: {', '.join(states) or 'none'}.")
+            elif name == "track_shipment":
+                lines.append(f"{data['order_id']}: {data['status']}. {data['explanation']}")
             elif name == "get_order":
                 lines.append(f"Order {data['order_id']} is {data['status']}.")
             elif name == "search_policy":

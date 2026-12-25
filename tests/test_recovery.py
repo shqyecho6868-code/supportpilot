@@ -5,7 +5,7 @@ import datetime as dt
 
 import pytest
 
-from supportpilot.actions import FAILED_REPLY
+from supportpilot.actions import FAILED_REPLY, UNKNOWN
 from supportpilot.conversations import ConversationStore
 from supportpilot.extraction import IdleExtractor
 from supportpilot.llm.rule_based import RuleBasedLLM
@@ -111,11 +111,15 @@ async def test_looking_at_the_history_while_the_answer_is_written(make_client):
 
 
 async def test_crash_between_the_change_and_the_checkpoint(make_client, monkeypatch):
-    client, _ = await make_client()
+    client, app = await make_client()
     thread_id = await _paused(client)
     await _die_before_checkpoint(client, thread_id, monkeypatch)
     [_, reply] = await _history(client)
-    assert reply["actions"][-1] == f"{MOVED} succeeded"
+    assert reply["actions"][-1] == f"{MOVED} {UNKNOWN}"  # the sender may still be alive
+    await query("UPDATE action_requests SET lease_until = now() - interval '1 s'")
+    await app.state.ctx.executor.reconcile_once()
+    [_, reply] = await _history(client)
+    assert reply["actions"][-1] == f"{MOVED} succeeded" and "was changed.]" in reply["content"]
 
     # Approving again finishes the turn; it used to say that there was nothing to change.
     resp = await confirm(client, ALICE, thread_id, "approve")

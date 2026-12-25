@@ -9,6 +9,7 @@ from psycopg_pool import AsyncConnectionPool
 SQL_DIR = Path(__file__).resolve().parents[2] / "db" / "init"
 
 _DROP_ALL = """
+DROP TABLE IF EXISTS action_events, action_requests CASCADE;
 DROP TABLE IF EXISTS customer_facts, customer_profiles, daily_notes, conversation_summaries, messages,
     conversations CASCADE;
 DROP TABLE IF EXISTS tickets, idempotency_keys, order_events, orders, customers CASCADE;
@@ -27,21 +28,26 @@ def create_pool(conninfo: str, *, min_size: int = 1, max_size: int = 10) -> Asyn
     )
 
 
-async def ensure_conversation_schema(pool: AsyncConnectionPool) -> None:
-    """Create the conversation and memory tables if missing (idempotent; safe with several instances)."""
+# Tables the API creates itself, so an existing data volume gets them too. Safe to run again.
+_AT_STARTUP = ("05_conversations.sql", "06_actions.sql")
+
+
+async def ensure_schema(pool: AsyncConnectionPool) -> None:
+    """Create the conversation, memory and action tables if missing (safe with several instances)."""
     async with pool.connection() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('supportpilot:schema'))")
         # No parameters and prepare=False: sent as one script of several statements.
-        await conn.execute((SQL_DIR / "05_conversations.sql").read_text(), prepare=False)
+        for name in _AT_STARTUP:
+            await conn.execute((SQL_DIR / name).read_text(), prepare=False)
 
 
 async def reset_database(conninfo: str) -> None:
     """Drop the application tables (conversations included) and recreate them with seed data."""
     schema = (SQL_DIR / "01_schema.sql").read_text()
     seed = (SQL_DIR / "02_seed.sql").read_text()
-    conversations = (SQL_DIR / "05_conversations.sql").read_text()
     async with await psycopg.AsyncConnection.connect(conninfo, autocommit=True) as conn:
         await conn.execute(_DROP_ALL)
         await conn.execute(schema)
-        await conn.execute(conversations)
+        for name in _AT_STARTUP:
+            await conn.execute((SQL_DIR / name).read_text())
         await conn.execute(seed)

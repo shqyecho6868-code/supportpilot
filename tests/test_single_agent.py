@@ -29,7 +29,16 @@ async def test_one_agent_holds_every_tool_and_no_router_runs(make_client):
     assert "shipped" in turn["reply"]
     name, tools = llm.calls[0]
     assert name == "single_agent"
-    assert set(tools) == {"get_order", "list_my_orders", "update_address", "create_ticket", "search_policy"}
+    assert set(tools) == {
+        "get_order",
+        "list_my_orders",
+        "track_shipment",
+        "get_refund_status",
+        "refund_order",
+        "update_address",
+        "create_ticket",
+        "search_policy",
+    }
 
 
 async def test_address_change_still_waits_for_confirmation(make_client):

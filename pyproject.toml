@@ -61,3 +61,4 @@ select = ["E", "F", "I", "B", "UP", "ASYNC"]
 supportpilot = "supportpilot.api.app:main"
 supportpilot-eval = "supportpilot.evals.cli:main"
 supportpilot-memory = "supportpilot.profile:main"
+supportpilot-commerce = "supportpilot.commerce.app:main"

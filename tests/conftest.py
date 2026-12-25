@@ -16,10 +16,12 @@ import pytest
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.commerce.servers import Commerce, in_process
 from supportpilot.config import Settings
 from supportpilot.db import create_pool, reset_database
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.mcp_server import build_mcp_server
+from supportpilot.remote import RemoteServers
 from supportpilot.tools import ToolGateway
 
 PG_SERVER = os.getenv("TEST_PG_SERVER", "postgresql://supportpilot:supportpilot@localhost:5432")
@@ -69,6 +71,7 @@ def settings() -> Settings:
         # Most flow tests exercise the routed graph (router, specialist agents); the default
         # single-agent graph is covered in tests/test_single_agent.py.
         agent_architecture="routed",
+        rate_limit_per_minute=0,
     )
 
 
@@ -90,15 +93,31 @@ async def pool(clean_state):
 
 
 @pytest.fixture
-def gateway(pool) -> ToolGateway:
-    return ToolGateway(build_mcp_server(pool))
+def _providers() -> tuple[Commerce, RemoteServers]:
+    return in_process(timeout_seconds=0.5)
 
 
 @pytest.fixture
-async def client(settings, clean_state) -> AsyncIterator[httpx.AsyncClient]:
+def commerce(_providers) -> Commerce:
+    """The payment provider and the carrier, in this process. ``commerce.faults`` breaks them."""
+    return _providers[0]
+
+
+@pytest.fixture
+def remote(_providers) -> RemoteServers:
+    return _providers[1]
+
+
+@pytest.fixture
+def gateway(pool, remote) -> ToolGateway:
+    return ToolGateway(build_mcp_server(pool, remote=remote))
+
+
+@pytest.fixture
+async def client(settings, clean_state, remote) -> AsyncIterator[httpx.AsyncClient]:
     from supportpilot.api.app import create_app
 
-    app = create_app(settings, llm=RuleBasedLLM())
+    app = create_app(settings, llm=RuleBasedLLM(), remote=remote)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=30) as c:
@@ -106,7 +125,7 @@ async def client(settings, clean_state) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def make_client(settings, clean_state):
+async def make_client(settings, clean_state, remote):
     """Factory for an API client with custom settings / LLM / long-term memory.
 
     Yields ``open(**overrides) -> (client, app)``; everything is closed at teardown.
@@ -119,7 +138,10 @@ async def make_client(settings, clean_state):
 
         async def open_client(*, llm=None, long_term=None, **overrides):
             app = create_app(
-                settings.model_copy(update=overrides), llm=llm or RuleBasedLLM(), long_term=long_term
+                settings.model_copy(update=overrides),
+                llm=llm or RuleBasedLLM(),
+                long_term=long_term,
+                remote=remote,
             )
             await stack.enter_async_context(app.router.lifespan_context(app))
             transport = httpx.ASGITransport(app=app)

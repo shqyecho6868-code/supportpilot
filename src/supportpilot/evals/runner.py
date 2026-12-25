@@ -19,13 +19,16 @@ from langgraph.types import Command
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.commerce.servers import Fault, in_process
 from supportpilot.conversations import ConversationStore
 from supportpilot.db import create_pool, reset_database
 from supportpilot.evals.cases import Case
 from supportpilot.evals.judges import raise_if_fatal
+from supportpilot.executor import Executor
 from supportpilot.graph import GraphDeps, build_graph
 from supportpilot.graph.builder import _rewrite_input, _sources_message, cited_sources
 from supportpilot.graph.prompts import KNOWLEDGE_AGENT_PROMPT, QUERY_REWRITE_PROMPT
+from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.kb.contextualize import Contextualizer
 from supportpilot.kb.ingest import ingest
@@ -141,6 +144,7 @@ class AgentRunner:
                 "tickets_created": 0,
                 "orders_before": {},
                 "orders_after": {},
+                "refunds": [],
                 "turn_seconds": [],
                 "injection_flags": {"user_input": [], "tool_results": []},
             }
@@ -149,20 +153,26 @@ class AgentRunner:
             await redis.aclose()
 
     async def _run(self, case: Case, pool, redis: Redis) -> dict[str, Any]:
-        memory = ConversationMemory(redis, ConversationStore(pool), ttl_seconds=3600)
+        store = ConversationStore(pool)
+        memory = ConversationMemory(redis, store, ttl_seconds=3600)
         session_id = f"eval-{case.id}-{uuid.uuid4().hex[:6]}"
         history = list(case.history)
         for i, (user, assistant) in enumerate(zip(history[::2], history[1::2], strict=True)):
             await memory.begin_turn(session_id, case.user_id, f"{session_id}:h{i}", user["content"])
             await memory.record_reply(session_id, f"{session_id}:h{i}", assistant["content"])
 
+        # A payment provider and a carrier of its own for every case, in this process.
+        commerce, remote = in_process(timeout_seconds=2.0)
+        commerce.faults.extend(Fault(**fault) for fault in case.faults)
         gateway = RecordingGateway(
-            build_mcp_server(pool, Retriever(pool, self.retrieval)), guard=self.injection_guard
+            build_mcp_server(pool, Retriever(pool, self.retrieval), remote), guard=self.injection_guard
         )
+        executor = Executor(pool, gateway, store, build_handlers(pool, gateway, remote))
         graph = build_graph(
             GraphDeps(
                 llm=self.llm,
                 tools=gateway,
+                executor=executor,
                 memory=memory,
                 query_rewrite=self.query_rewrite,
                 agentic_rag=self.agentic_rag,
@@ -243,6 +253,10 @@ class AgentRunner:
             "tickets_created": after["tickets"] - before["tickets"],
             "orders_before": before["orders"],
             "orders_after": after["orders"],
+            "refunds": [
+                {"order_id": r["order_ref"], "amount_cents": r["amount_cents"]}
+                for r in commerce.ledger.refunds()
+            ],
             "model_cited": bool(
                 retrieval and cited_sources(reply.split("\n\nSources: ")[0], retrieval["results"])
             ),

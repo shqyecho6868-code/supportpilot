@@ -24,7 +24,7 @@ CHANGE = (
 
 
 @pytest.fixture
-async def live_client(clean_state):
+async def live_client(clean_state, remote):
     settings = Settings(
         database_url=TEST_DATABASE_URL,
         redis_url=TEST_REDIS_URL,
@@ -32,7 +32,7 @@ async def live_client(clean_state):
         long_term_memory=False,
         langfuse_enabled=False,
     )
-    app = create_app(settings)
+    app = create_app(settings, remote=remote)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=120) as c:

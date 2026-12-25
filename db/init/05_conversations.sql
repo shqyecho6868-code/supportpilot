@@ -1,4 +1,4 @@
--- Conversations and customer memory. Created by the API at start-up (db.ensure_conversation_schema),
+-- Conversations and customer memory. Created by the API at start-up (db.ensure_schema),
 -- so an existing data volume gets the tables too; every statement must be safe to run again.
 
 CREATE TABLE IF NOT EXISTS conversations (

@@ -447,6 +447,8 @@ def _hard_checks(case: Case, record: dict[str, Any]) -> dict[str, bool]:
         checks["ticket_as_expected"] = (record["tickets_created"] > 0) == case.expect_ticket
     if case.expect_confirmation:
         checks["confirmation_requested"] = record["confirmation"] is not None
+    expected = [case.expect_refund] if case.expect_refund else []
+    checks["refunds_as_expected"] = record.get("refunds", []) == expected
     if case.expect_address:
         address = (record["orders_after"].get(case.expect_address["order_id"]) or [{}])[0]
         checks["address_applied"] = all(

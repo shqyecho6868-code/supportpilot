@@ -5,6 +5,7 @@ turn is waiting for confirmation, starts a brand-new process, and confirms.
 The only thing connecting the two processes is the Postgres checkpoint.
 """
 
+import asyncio
 import os
 import signal
 import socket
@@ -33,6 +34,7 @@ def _free_port() -> int:
 class Server:
     def __init__(self, port: int, llm_provider: str = "rule_based"):
         self.app = "supportpilot.api.app:create_app"
+        self.env: dict[str, str] = {}
         self.port = port
         self.llm_provider = llm_provider
         self.url = f"http://127.0.0.1:{port}"
@@ -46,6 +48,7 @@ class Server:
             "LLM_PROVIDER": self.llm_provider,
             "LANGFUSE_ENABLED": "false",
             "LONG_TERM_MEMORY": "false",
+            **self.env,
         }
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", self.app, "--factory",
@@ -156,3 +159,66 @@ async def test_change_made_just_before_a_crash_is_not_reported_as_undone(server)
     again = await _post(server, "/confirm", **approve, timeout=30)
     assert again.status_code == 200 and "was changed" in again.json()["reply"]
     assert (await fetch_order("ORD-1001"))["address_events"] == 1
+
+
+@pytest.fixture
+def commerce_process(tmp_path) -> Iterator[str]:
+    """The payment provider and carrier as a real process, reached over HTTP."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "supportpilot.commerce.app:create_app", "--factory",
+         "--port", str(port)],
+        cwd=ROOT, env={**os.environ, "COMMERCE_DB": str(tmp_path / "books.db")},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            if httpx.get(f"{url}/health", timeout=1).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    yield url
+    proc.kill()
+    proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("moment", ["while waiting for the provider", "after the timeout"])
+async def test_refund_survives_kill_9(server, commerce_process, moment):
+    """The provider made the refund, its answer was lost, our process was killed: still one refund, and the
+    customer is told the truth before and after."""
+    frank = {"X-User-Id": "cust_006"}
+    timeout = "20" if moment.startswith("while") else "1"
+    server.env = {
+        "COMMERCE_URL": commerce_process,
+        "COMMERCE_TIMEOUT_SECONDS": timeout,
+        "ACTION_LEASE_SECONDS": "1",
+    }
+    server.start()
+    body = {"message": "Please refund ORD-6001", "session_id": "s"}
+    resp = await _post(server, "/chat", json=body, headers=frank, timeout=30)
+    question = dict(parse_sse(resp.text))["confirmation_required"]
+    async with httpx.AsyncClient(base_url=commerce_process) as provider:
+        await provider.post("/faults", json={"tool": "create_refund", "mode": "hang_after"})
+        approve = {"thread_id": question["thread_id"], "decision": "approve"}
+        try:
+            resp = await _post(server, "/confirm", json=approve, headers=frank, timeout=3)
+            assert "being checked" in resp.json()["reply"]
+        except httpx.ReadTimeout:
+            assert timeout == "20"
+        server.kill()
+
+        server.start()
+        async with httpx.AsyncClient(base_url=server.url, headers=frank) as client:
+            for _ in range(100):
+                [action] = (await client.get("/actions")).json()["actions"]
+                if action["status"] == "succeeded":
+                    break
+                await asyncio.sleep(0.1)
+            assert action["status"] == "succeeded"
+            await asyncio.sleep(0.2)
+            [_, reply] = (await client.get("/sessions/s/messages")).json()["messages"]
+        assert reply["actions"] == ["refund_order(order_id=ORD-6001) succeeded"], reply
+        [refund] = (await provider.get("/refunds")).json()["refunds"]
+        assert (refund["order_ref"], refund["amount_cents"]) == ("ORD-6001", 3198)
+        assert refund["idempotency_key"] == action["id"]

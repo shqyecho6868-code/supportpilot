@@ -29,6 +29,7 @@ from sse_starlette import EventSourceResponse
 
 from supportpilot.actions import AWAITING, action_log, changes_made, failed_reply, paused_action_log
 from supportpilot.api.schemas import (
+    ActionPage,
     ChatRequest,
     ConfirmRequest,
     ConfirmResponse,
@@ -39,10 +40,13 @@ from supportpilot.api.schemas import (
 )
 from supportpilot.config import Settings, get_settings
 from supportpilot.conversations import ConversationStore, SessionOwnershipError
-from supportpilot.db import create_pool, ensure_conversation_schema
+from supportpilot.db import create_pool, ensure_schema
+from supportpilot.executor import Executor, ExecutorConfig
 from supportpilot.extraction import IdleExtractor
 from supportpilot.graph import GraphDeps, build_graph
+from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
+from supportpilot.limits import Busy, Lock, seconds_to_wait
 from supportpilot.llm import LLMClient, build_llm
 from supportpilot.llm.usage import metered
 from supportpilot.longterm import (
@@ -56,7 +60,9 @@ from supportpilot.longterm import (
 from supportpilot.mcp_server import build_mcp_server
 from supportpilot.memory import ConversationMemory
 from supportpilot.observability import configure_tracing
+from supportpilot.policy import RefundLimits
 from supportpilot.profile import CustomerProfiles
+from supportpilot.remote import RemoteServers
 from supportpilot.summarizer import ConversationSummarizer
 from supportpilot.tools import ToolGateway
 
@@ -76,6 +82,7 @@ class AppContext:
     store: ConversationStore
     summarizer: ConversationSummarizer
     profiles: CustomerProfiles
+    executor: Executor
     extractor: IdleExtractor | None  # None: extraction is off, or runs after every turn
 
 
@@ -97,6 +104,7 @@ def create_app(
     settings: Settings | None = None,
     llm: LLMClient | None = None,
     long_term: LongTermMemory | None = None,
+    remote: RemoteServers | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
 
@@ -108,7 +116,7 @@ def create_app(
         try:
             checkpointer = AsyncPostgresSaver(pool)
             await checkpointer.setup()
-            await ensure_conversation_schema(pool)
+            await ensure_schema(pool)
             tracer = configure_tracing(
                 public_key=settings.langfuse_public_key,
                 secret_key=settings.langfuse_secret_key,
@@ -145,12 +153,31 @@ def create_app(
                 if on_idle
                 else None
             )
+            servers = remote or RemoteServers.at(
+                settings.commerce_url, timeout_seconds=settings.commerce_timeout_seconds
+            )
+            gateway = ToolGateway(
+                build_mcp_server(pool, Retriever(pool, RetrievalConfig.from_settings(settings)), servers),
+                guard=settings.injection_guard,
+            )
+            executor = Executor(
+                pool,
+                gateway,
+                store,
+                build_handlers(
+                    pool,
+                    gateway,
+                    servers,
+                    limits=RefundLimits(settings.refund_limit_cents, settings.refund_customer_limit_cents),
+                    breaker_failures=settings.refund_breaker_failures,
+                    breaker_seconds=settings.refund_breaker_seconds,
+                ),
+                ExecutorConfig(lease_seconds=settings.action_lease_seconds),
+            )
             deps = GraphDeps(
                 llm=llm_client,
-                tools=ToolGateway(
-                    build_mcp_server(pool, Retriever(pool, RetrievalConfig.from_settings(settings))),
-                    guard=settings.injection_guard,
-                ),
+                tools=gateway,
+                executor=executor,
                 memory=memory,
                 max_agent_steps=settings.max_agent_steps,
                 query_rewrite=settings.retrieval_query_rewrite,
@@ -181,14 +208,19 @@ def create_app(
                     keep=settings.memory_max_messages,
                 ),
                 profiles,
+                executor,
                 extractor,
             )
-            worker = asyncio.create_task(extractor.run()) if extractor else None
+            workers = {asyncio.create_task(executor.run_forever())}
+            if extractor:
+                workers.add(asyncio.create_task(extractor.run()))
             yield
-            if extractor and worker:
+            executor.stop()
+            if extractor:
                 extractor.stop()
-                # A batch cut off here keeps its lease and is picked up again after it expires.
-                await asyncio.wait({worker}, timeout=30)
+            # Work cut off here keeps its lease and is picked up again after it expires.
+            await asyncio.wait(workers, timeout=30)
+            for worker in workers:
                 worker.cancel()
             await background.drain()
         finally:
@@ -335,7 +367,29 @@ def create_app(
         ctx: Annotated[AppContext, Depends(get_ctx)],
         user_id: Annotated[str, Depends(current_user)],
     ) -> EventSourceResponse:
+        if wait := await seconds_to_wait(ctx.redis, user_id, ctx.settings.rate_limit_per_minute):
+            raise HTTPException(
+                429, f"Too many messages. Please wait {wait} seconds.", headers={"Retry-After": str(wait)}
+            )
         session_id = body.session_id or uuid.uuid4().hex
+        # Held until the turn is over: two turns at once would not see each other's messages.
+        turn_lock = None
+        try:
+            turn_lock = await Lock.take(ctx.redis, f"sp:lock:turn:{session_id}")
+        except Busy:
+            raise HTTPException(409, "Your previous message is still being answered.") from None
+        except RedisError:
+            log.warning("Redis is unavailable; turns of %s are not kept apart", session_id)
+        try:
+            return await start_turn(ctx, user_id, session_id, body, turn_lock)
+        except BaseException:
+            if turn_lock:
+                await turn_lock.release()
+            raise
+
+    async def start_turn(
+        ctx: AppContext, user_id: str, session_id: str, body: ChatRequest, turn_lock: Lock | None
+    ) -> EventSourceResponse:
         thread_id = f"{session_id}:{uuid.uuid4().hex[:12]}"
         try:
             # Stores the customer's message before anything can fail.
@@ -392,12 +446,16 @@ def create_app(
                 message = await record_failure(ctx, session_id, thread_id)
                 await queue.put(sse("error", {"thread_id": thread_id, "message": message}))
             finally:
+                if turn_lock:
+                    await turn_lock.release()
                 ctx.tracer.flush()
                 await queue.put(None)
 
+        # Started here and not in the generator below, which never runs if the customer is gone already.
+        task = ctx.background.spawn(run_turn())
+
         async def events() -> AsyncIterator[dict[str, str]]:
             yield sse("meta", {"session_id": session_id, "thread_id": thread_id})
-            task = ctx.background.spawn(run_turn())
             while (item := await queue.get()) is not None:
                 yield item
             await task
@@ -416,73 +474,78 @@ def create_app(
         if not state.values or state.values.get("user_id") != user_id:
             raise HTTPException(404, "Unknown thread")
 
-        # One resume per thread at a time; the tool's idempotency key backs this up.
-        lock_key = f"sp:lock:confirm:{body.thread_id}"
+        # One resume per thread at a time. Without Redis nothing is confirmed; the executor would still
+        # carry out an action only once.
         try:
-            locked = await ctx.redis.set(lock_key, user_id, nx=True, ex=120)
+            confirm_lock = await Lock.take(ctx.redis, f"sp:lock:confirm:{body.thread_id}")
+        except Busy:
+            raise HTTPException(409, "This confirmation is already being processed") from None
         except RedisError as exc:
             log.warning("confirmation lock unavailable", exc_info=True)
             raise HTTPException(
                 503, "Confirmations are unavailable right now. Nothing was changed; please try again."
             ) from exc
-        if not locked:
-            raise HTTPException(409, "This confirmation is already being processed")
         try:
-            state = await ctx.graph.aget_state(config)
-            if not state.interrupts:
-                # Approved before, but the answer was cut off: say what was done instead of an error.
-                if reply := await ctx.store.interrupted_change(user_id, body.thread_id):
-                    return ConfirmResponse(
-                        status="completed", thread_id=body.thread_id, decision=body.decision, reply=reply
-                    )
-                raise HTTPException(409, "No pending confirmation for this thread")
-            pending = state.interrupts[0].value
-            expires_at = pending.get("expires_at")
-            expired = bool(expires_at) and dt.datetime.now(dt.UTC) > dt.datetime.fromisoformat(expires_at)
-            # Unless it was approved in time and the process died right after making the change.
-            key = state.values["pending_action"]["idempotency_key"]
-            expired = expired and not await ctx.store.applied(user_id, key)
-            decision = "expired" if expired else body.decision
-            session_id = state.values["session_id"]
-            with (
-                metered() as meter,
-                ctx.tracer.trace(
-                    "confirm",
-                    user_id=user_id,
-                    session_id=session_id,
-                    tags=trace_tags("confirm"),
-                    metadata={"thread_id": body.thread_id, "decision": decision},
-                    input={"decision": body.decision, "pending": pending},
-                ) as root,
-            ):
-                # An expired request is resumed too, so the turn ends cleanly (nothing applied) and the
-                # conversation records that it expired.
-                try:
-                    await ctx.graph.ainvoke(Command(resume=decision), config)
-                    await finish_turn(
-                        ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
-                    )
-                except Exception:
-                    await record_failure(ctx, session_id, body.thread_id)
-                    raise
-            ctx.tracer.flush()
-            state = await ctx.graph.aget_state(config)
+            return await resume(ctx, user_id, body, config)
         finally:
-            try:
-                await ctx.redis.delete(lock_key)
-            except RedisError:  # the change may be done already: report that, and let the lock expire
-                log.warning("could not release the confirmation lock", exc_info=True)
+            await confirm_lock.release()
 
-        if expired:
+    async def resume(
+        ctx: AppContext, user_id: str, body: ConfirmRequest, config: dict[str, Any]
+    ) -> ConfirmResponse:
+        state = await ctx.graph.aget_state(config)
+        if not state.interrupts:
+            # Approved before, but the answer was cut off: say what was done instead of an error.
+            if reply := await ctx.store.interrupted_change(user_id, body.thread_id):
+                return ConfirmResponse(
+                    status="completed", thread_id=body.thread_id, decision=body.decision, reply=reply
+                )
+            raise HTTPException(409, "No pending confirmation for this thread")
+        pending = state.interrupts[0].value
+        session_id = state.values["session_id"]
+        with (
+            metered() as meter,
+            ctx.tracer.trace(
+                "confirm",
+                user_id=user_id,
+                session_id=session_id,
+                tags=trace_tags("confirm"),
+                metadata={"thread_id": body.thread_id, "decision": body.decision},
+                input={"decision": body.decision, "pending": pending},
+            ) as root,
+        ):
+            # A request that has expired or was replaced is resumed too, so the turn ends cleanly and the
+            # conversation says so. The executor decides, not the client's clock.
+            try:
+                await ctx.graph.ainvoke(Command(resume=body.decision), config)
+                await finish_turn(
+                    ctx, user_id, session_id, body.thread_id, state.values["user_message"], meter, root
+                )
+            except Exception:
+                await record_failure(ctx, session_id, body.thread_id)
+                raise
+        ctx.tracer.flush()
+        state = await ctx.graph.aget_state(config)
+
+        action = await ctx.executor.get(pending["action_id"])
+        if action["status"] == "expired":
             raise HTTPException(
                 410,
                 {
                     "error": "confirmation_expired",
                     "message": (
-                        f"This confirmation request expired at {expires_at}. Nothing was changed; "
+                        f"This confirmation request expired at {pending['expires_at']}. Nothing was changed; "
                         "please ask again if you still want the change."
                     ),
-                    "expires_at": expires_at,
+                    "expires_at": pending["expires_at"],
+                },
+            )
+        if action["status"] == "superseded":
+            raise HTTPException(
+                409,
+                {
+                    "error": "confirmation_superseded",
+                    "message": "A newer request replaced this one. Nothing was changed by this one.",
                 },
             )
 
@@ -549,6 +612,13 @@ def create_app(
             messages=[r for r in rows if r["turn_seq"] in seqs],
             next_cursor=seqs[0] if more else None,
         )
+
+    @app.get("/actions")
+    async def actions(
+        ctx: Annotated[AppContext, Depends(get_ctx)], user_id: Annotated[str, Depends(current_user)]
+    ) -> ActionPage:
+        """The changes the customer asked for, newest first, and what became of them."""
+        return ActionPage(actions=await ctx.executor.list(user_id))
 
     @app.get("/memory")
     async def show_memory(

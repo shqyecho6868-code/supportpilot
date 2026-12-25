@@ -1,6 +1,6 @@
 """LangGraph orchestration.
 
-    START -> router -+-> order_agent <-> confirm   (confirm pauses with interrupt())
+    START -> router -+-> order_agent -> propose -> confirm -> order_agent
                      +-> knowledge_agent            (rewrite query -> search_policy -> cited answer;
                      |                               agentic mode: decide -> search -> grade -> rewrite)
                      +-> chitchat                   (smalltalk / out_of_scope: polite reply, no ticket)
@@ -11,14 +11,15 @@
 With ``architecture="single"`` (an evaluation baseline) there is no router: one agent holds every
 tool (orders, update_address, create_ticket, search_policy) and handles every message itself.
 
-    START -> screen -> agent <-> confirm -> save_memory -> END
+    START -> screen -> agent -> propose -> confirm -> agent -> save_memory -> END
 
 Before routing, the router screens the customer's message with the injection guard and recalls
 long-term memories; both reach the agents as per-turn system context.
 
-The confirm node is the human-in-the-loop gate: it pauses the graph before any
-tool in CONFIRMATION_REQUIRED runs. Because the graph is checkpointed to
-Postgres, a paused turn survives a process restart and resumes from /confirm.
+Changes never run in the agent node. ``propose`` records the change and lets the policy decide; if the
+customer has to agree, ``confirm`` pauses the graph with interrupt() and then has the executor carry it
+out. Because the graph is checkpointed to Postgres, a paused turn survives a process restart and resumes
+from /confirm. ``executor.py`` explains what happens when something breaks in between.
 """
 
 import datetime as dt
@@ -36,10 +37,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from supportpilot.actions import action_log
+from supportpilot.executor import Executor
 from supportpilot.graph.prompts import (
     ACTION_LOG_PREFIX,
     CHITCHAT_PROMPT,
-    CONFIRMATION_EXPIRED_RESULT,
     CONVERSATION_SUMMARY_CONTEXT,
     CUSTOMER_PROFILE_CONTEXT,
     KNOWLEDGE_AGENT_PROMPT,
@@ -62,13 +63,16 @@ from supportpilot.longterm import LongTermMemory, NullLongTermMemory
 from supportpilot.memory import ConversationMemory
 from supportpilot.observability import get_tracer
 from supportpilot.profile import CustomerProfiles
-from supportpilot.tools import CONFIRMATION_REQUIRED, ORDER_AGENT_TOOLS, SINGLE_AGENT_TOOLS, ToolGateway
+from supportpilot.tools import (
+    CONFIRMATION_REQUIRED,
+    ORDER_AGENT_TOOLS,
+    SINGLE_AGENT_TOOLS,
+    TOOLS,
+    ToolGateway,
+    ToolResult,
+)
 
 STEP_LIMIT_REPLY = "Sorry, I wasn't able to finish that. I can open a ticket for a human agent if you'd like."
-DECLINED_RESULT = (
-    "The customer declined this change at the confirmation step. Nothing was changed. "
-    "Do not retry unless the customer asks again."
-)
 
 
 # Most passages handed to the answer after several agentic retrieval rounds.
@@ -100,6 +104,7 @@ _GRADE_SCHEMA = {
 class GraphDeps:
     llm: LLMClient
     tools: ToolGateway
+    executor: Executor  # everything that changes something goes through it
     memory: ConversationMemory
     max_agent_steps: int = 8
     query_rewrite: bool = True
@@ -195,10 +200,12 @@ def _emit_text(text: str) -> None:
     get_stream_writer()({"type": "token", "text": text})
 
 
-def _confirmed(state: TurnState, outcome: dict[str, Any]) -> dict[str, Any]:
-    """Every tool_result of the assistant's turn in one user message, in call order."""
+def _answered(state: TurnState, content: str, is_error: bool) -> dict[str, Any]:
+    """Give the agent the result of its pending change: every tool_result of its turn in one user
+    message, in call order."""
+    pending = state["pending_action"]
     order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
-    results = [*state["pending_action"]["completed_results"], outcome]
+    results = [*pending["completed_results"], _tool_result(pending["tool_use_id"], content, is_error)]
     results.sort(key=lambda r: order.index(r["tool_use_id"]))
     return {
         "messages": [*state["messages"], {"role": "user", "content": results}],
@@ -272,6 +279,21 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         writer({"type": "route", "intent": "agent"})
         return {**updates, "intent": "agent"}
 
+    async def _call(state: TurnState, name: str, args: dict[str, Any]) -> ToolResult:
+        """Run a tool that needs no confirmation."""
+        if name not in TOOLS or TOOLS[name].risk == "read":
+            return await deps.tools.call(name, args, user_id=state["user_id"])
+        action = await deps.executor.run(
+            f"act_{uuid.uuid4().hex}",
+            user_id=state["user_id"],
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            tool=name,
+            args=args,
+        )
+        content, is_error = deps.executor.tool_result(action)
+        return ToolResult(content, is_error)
+
     def tool_agent(prompt: str, tool_names: frozenset[str], name: str):
         """A tool-use loop node: the order agent, or the single agent that holds every tool."""
 
@@ -303,7 +325,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if not turn.tool_uses:
             return {"messages": messages, "reply": turn.text, "steps": steps + 1, "pending_action": None}
 
-        # Run read-only tools now; hold back at most one mutating tool for confirmation.
+        # Run what needs no question now; hold back at most one change for the customer to confirm.
         retrieval = state.get("retrieval")
         results: list[dict[str, Any]] = []
         pending: dict[str, Any] | None = None
@@ -314,9 +336,8 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                         "tool_use_id": call["id"],
                         "name": call["name"],
                         "input": call["input"],
-                        # Fixed before the pause, so every retry of this action reuses the same key.
-                        "idempotency_key": f"{state['session_id']}:{uuid.uuid4().hex}",
-                        # Fixed here too (this node does not re-run on resume; confirm does).
+                        # Fixed here, before anything happens to it: every retry is the same action.
+                        "action_id": f"act_{uuid.uuid4().hex}",
                         "expires_at": time.time() + deps.confirmation_ttl_seconds,
                     }
                 else:
@@ -324,7 +345,7 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                         _tool_result(call["id"], "Only one change can be confirmed at a time.", True)
                     )
                 continue
-            result = await deps.tools.call(call["name"], call["input"], user_id=state["user_id"])
+            result = await _call(state, call["name"], call["input"])
             results.append(_tool_result(call["id"], result.content, result.is_error))
             if call["name"] == "search_policy" and not result.is_error:
                 retrieval = _add_search(retrieval, call["input"].get("query", ""), result.content)
@@ -355,77 +376,37 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             "retrieval": retrieval,
         }
 
+    async def propose(state: TurnState) -> dict[str, Any]:
+        """Let the policy decide about the requested change, before the customer is asked. A node of its
+        own: confirm re-runs from the top on resume, and this must not."""
+        pending = state["pending_action"]
+        action = await deps.executor.propose(
+            pending["action_id"],
+            user_id=state["user_id"],
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            tool=pending["name"],
+            args=pending["input"],
+            expires_at=dt.datetime.fromtimestamp(pending["expires_at"], dt.UTC),
+        )
+        if action["status"] == "pending_confirmation":
+            return {"pending_action": {**pending, "question": deps.executor.question(action)}}
+        return _answered(state, *deps.executor.tool_result(action))
+
     async def confirm(state: TurnState) -> dict[str, Any]:
         # NOTE: on resume LangGraph re-runs this node from the top, so everything
         # before interrupt() must be free of side effects.
-        action = state["pending_action"]
-        args = action["input"]
-        user_id = state["user_id"]
-        writer = get_stream_writer()
-
-        async def apply() -> dict[str, Any]:
-            result = await deps.tools.call(
-                action["name"], args, user_id=user_id, idempotency_key=action["idempotency_key"]
+        pending = state["pending_action"]
+        action = await deps.executor.current(pending["action_id"])
+        if action["status"] == "pending_confirmation":
+            decision = interrupt(pending["question"])
+            action = await deps.executor.confirm(
+                action["id"], user_id=state["user_id"], approve=decision == "approve"
             )
-            return _tool_result(action["tool_use_id"], result.content, result.is_error)
-
-        if await deps.memory.store.applied(user_id, action["idempotency_key"]):
-            # The process died after the change but before this step was saved. The same key only
-            # returns the stored result; the checks below would report that nothing was changed.
-            outcome = await apply()
-            writer({"type": "action_result", "decision": "approve", "is_error": outcome["is_error"]})
-            return _confirmed(state, outcome)
-
-        # Pre-check so we never ask the customer to approve something that cannot happen.
-        current = await deps.tools.call("get_order", {"order_id": args.get("order_id", "")}, user_id=user_id)
-        precheck_error: str | None = None
-        if current.is_error:
-            precheck_error = current.content
-        elif (status := json.loads(current.content)["status"]) != "pending":
-            precheck_error = (
-                f"Order {args['order_id']} is {status}; "
-                "the address can only be changed while the order is pending."
-            )
-
-        elif json.loads(current.content)["shipping_address"] == {
-            k: args.get(k) for k in ("street", "city", "state", "postal_code", "country")
-        }:
-            precheck_error = (
-                f"The shipping address of {args['order_id']} is already this address; nothing to change."
-            )
-
-        if precheck_error is not None:
-            outcome = _tool_result(action["tool_use_id"], precheck_error, True)
-        else:
-            expires_at = action.get("expires_at")
-            decision = interrupt(
-                {
-                    "type": "confirmation_required",
-                    "tool": action["name"],
-                    "expires_at": (
-                        dt.datetime.fromtimestamp(expires_at, dt.UTC).isoformat(timespec="seconds")
-                        if expires_at
-                        else None
-                    ),
-                    "order_id": args["order_id"],
-                    "current_address": json.loads(current.content)["shipping_address"],
-                    "new_address": {
-                        k: args.get(k) for k in ("street", "city", "state", "postal_code", "country")
-                    },
-                    "message": f"Please confirm the new shipping address for order {args['order_id']}.",
-                }
-            )
-            if decision == "approve" and expires_at and time.time() > expires_at:
-                decision = "expired"  # the API checks this too; this is the authoritative check
-            if decision == "approve":
-                outcome = await apply()
-            elif decision == "expired":
-                outcome = _tool_result(action["tool_use_id"], CONFIRMATION_EXPIRED_RESULT, True)
-            else:
-                outcome = _tool_result(action["tool_use_id"], DECLINED_RESULT, True)
-            writer({"type": "action_result", "decision": decision, "is_error": outcome["is_error"]})
-
-        return _confirmed(state, outcome)
+        # Otherwise it was answered before: the process died after carrying it out, or it has expired.
+        content, is_error = deps.executor.tool_result(action)
+        get_stream_writer()({"type": "action_result", "status": action["status"], "is_error": is_error})
+        return _answered(state, content, is_error)
 
     async def search(query: str, user_id: str) -> list[dict[str, Any]]:
         with tracer.span("retrieval", as_type="retriever", input=query) as obs:
@@ -543,7 +524,8 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     async def token_limit(state: TurnState) -> dict[str, Any]:
         """The conversation reached its token budget: hand it to a human and end politely."""
         transcript = _transcript(state)
-        result = await deps.tools.call(
+        result = await _call(
+            state,
             "create_ticket",
             {
                 "subject": "Conversation handed off: token limit reached",
@@ -552,28 +534,28 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                 ),
                 "priority": "normal",
             },
-            user_id=state["user_id"],
         )
-        ticket = "" if result.is_error else f" (ticket {json.loads(result.content)['ticket_id']})"
+        ticket_id = None if result.is_error else json.loads(result.content).get("ticket_id")
+        ticket = f" (ticket {ticket_id})" if ticket_id else ""
         reply = TOKEN_LIMIT_REPLY.format(ticket=ticket)
         _emit_text(reply)
         return {"reply": reply, "over_budget": True}
 
     async def handoff(state: TurnState) -> dict[str, Any]:
         transcript = _transcript(state)
-        result = await deps.tools.call(
+        result = await _call(
+            state,
             "create_ticket",
             {
                 "subject": "Customer asked for a human agent",
                 "description": f"Escalated by SupportPilot.\n\nConversation:\n{transcript}",
                 "priority": "normal",
             },
-            user_id=state["user_id"],
         )
-        if result.is_error:
+        ticket_id = None if result.is_error else json.loads(result.content).get("ticket_id")
+        if ticket_id is None:
             reply = "I'm connecting you with a human agent. Please hold on while I find someone."
         else:
-            ticket_id = json.loads(result.content)["ticket_id"]
             reply = (
                 f"I've passed this to a human agent (ticket {ticket_id}). "
                 "They'll follow up by email, usually within one business day."
@@ -607,18 +589,22 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if state.get("over_budget"):
             return "token_limit"
         if state.get("pending_action"):
-            return "confirm"
+            return "propose"
         if state.get("reply") is not None:
             return "save_memory"
         return agent_node
 
     graph = StateGraph(TurnState)
+    graph.add_node("propose", propose)
     graph.add_node("confirm", confirm)
+    graph.add_conditional_edges(
+        "propose", lambda s: "confirm" if s.get("pending_action") else agent_node, ["confirm", agent_node]
+    )
     graph.add_node("token_limit", token_limit)
     graph.add_node("save_memory", save_memory)
     graph.add_edge("token_limit", "save_memory")
     graph.add_edge("save_memory", END)
-    agent_targets = ["confirm", agent_node, "save_memory", "token_limit"]
+    agent_targets = ["propose", agent_node, "save_memory", "token_limit"]
 
     if deps.architecture == "single":
         graph.add_node("screen", screen_only)

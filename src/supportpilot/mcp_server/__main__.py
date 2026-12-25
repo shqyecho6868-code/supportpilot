@@ -11,6 +11,7 @@ from supportpilot.config import get_settings
 from supportpilot.db import create_pool
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.mcp_server.server import build_mcp_server
+from supportpilot.remote import RemoteServers
 
 
 async def _run() -> None:
@@ -19,7 +20,8 @@ async def _run() -> None:
     await pool.open(wait=True)
     try:
         retriever = Retriever(pool, RetrievalConfig.from_settings(settings))
-        await build_mcp_server(pool, retriever).run_stdio_async()
+        remote = RemoteServers.at(settings.commerce_url, timeout_seconds=settings.commerce_timeout_seconds)
+        await build_mcp_server(pool, retriever, remote).run_stdio_async()
     finally:
         await pool.close()
 
