@@ -27,6 +27,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 from pydantic import Field
 
+from supportpilot.guard import redact_secrets
 from supportpilot.kb import Retriever
 from supportpilot.policy import Shipment, lost_package, money
 from supportpilot.remote import RemoteError, RemoteServers
@@ -179,6 +180,16 @@ def build_mcp_server(
             raise ToolInputError("The carrier has no information about this package.")
         shipment = found["shipment"]
         lost = lost_package(Shipment.parse(shipment), dt.datetime.now(dt.UTC))
+        if lost.code == "marked_delivered":
+            return {
+                "order_id": order["id"],
+                "carrier": order["carrier"],
+                **shipment,
+                "counts_as_lost": False,
+                "refund": "only once the carrier accepts liability",
+                "explanation": "The carrier marked this package as delivered. If the customer does not have "
+                "it, call report_missing_delivery: the carrier is then asked to investigate.",
+            }
         return {
             "order_id": order["id"],
             "carrier": order["carrier"],
@@ -441,6 +452,97 @@ def build_mcp_server(
             await conn.execute(
                 "INSERT INTO idempotency_keys (user_id, key, tool_name, request_hash, response) "
                 "VALUES (%s, %s, 'create_ticket', '', %s)",
+                (user_id, idempotency_key, Jsonb(response)),
+            )
+        return response
+
+    @server.tool(annotations=ADD)
+    async def report_missing_delivery(
+        order_id: Annotated[str, Field(description="Order number, e.g. ORD-1001.")],
+        information: Annotated[
+            str,
+            Field(min_length=1, description="What the customer says about it, with every detail they gave."),
+        ],
+        idempotency_key: Annotated[str, Field(description="Id of the action; repeating it adds it once.")],
+        ctx: Context,
+    ) -> dict[str, Any]:
+        """A package is marked as delivered but the customer does not have it: open a case. The carrier is
+        asked to investigate, which takes days; the customer is notified about every step. If a case about
+        this order is open, the information is added to it: use the tool for every answer or new detail the
+        customer gives, also when the package has turned up. Not for packages that are still on their way."""
+        user_id = _current_user(ctx)
+        order = await _own_order(order_id, user_id)
+        information = redact_secrets(information.strip())
+
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM cases WHERE order_id = %s AND status = 'open'", (order["id"],)
+            )
+            known = await cur.fetchone()
+        if not known:
+            try:
+                if remote is None or not order["tracking_number"]:
+                    raise ToolInputError(f"There is no tracking information for {order['id']}.")
+                found = await remote.carrier.read(
+                    "track_package", {"tracking_number": order["tracking_number"]}
+                )
+            except RemoteError as exc:
+                raise ToolInputError("The carrier cannot be reached right now. Try again later.") from exc
+            if found["shipment"] is None or found["shipment"]["status"] != "delivered":
+                raise ToolInputError(
+                    f"The carrier has not marked {order['id']} as delivered. Use track_shipment to see where "
+                    "it is and whether it counts as lost."
+                )
+
+        async with pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"case:{order['id']}",)
+            )
+            cur = await conn.execute(
+                "SELECT response FROM idempotency_keys WHERE user_id = %s AND key = %s "
+                "AND tool_name = 'report_missing_delivery'",
+                (user_id, idempotency_key),
+            )
+            if done := await cur.fetchone():
+                return done["response"]
+            cur = await conn.execute(
+                "SELECT c.id, c.status, c.ticket_id, t.status = 'open' AS with_human FROM cases c "
+                "LEFT JOIN tickets t ON t.id = c.ticket_id "
+                "WHERE c.order_id = %s ORDER BY c.created_at DESC LIMIT 1",
+                (order["id"],),
+            )
+            case = await cur.fetchone()
+            if case and case["status"] == "handed_over" and case["with_human"]:
+                raise ToolInputError(
+                    f"A human agent is already working on this (ticket {case['ticket_id']}). Pass on "
+                    "anything new with create_ticket; it is added to that ticket."
+                )
+            is_new = case is None or case["status"] != "open"
+            if is_new:
+                cur = await conn.execute(
+                    "INSERT INTO cases (id, user_id, session_id, order_id) VALUES ('CASE-' || "
+                    "nextval('case_seq'), %s, COALESCE((SELECT session_id FROM action_requests "
+                    "WHERE id = %s), ''), %s) RETURNING id",
+                    (user_id, idempotency_key, order["id"]),
+                )
+                case = await cur.fetchone()
+            await conn.execute(
+                "INSERT INTO case_events (case_id, source, text) VALUES (%s, 'customer', %s)",
+                (case["id"], information),
+            )
+            await conn.execute("UPDATE cases SET wake_at = now() WHERE id = %s", (case["id"],))
+            response = {
+                "case_id": case["id"],
+                "order_id": order["id"],
+                "status": "opened" if is_new else "information added",
+                "next": "The carrier is asked to investigate. This usually takes a few days; the customer "
+                "gets a notification as soon as there is news and does not have to ask again."
+                if is_new
+                else "The case goes on with this information; the customer gets a notification.",
+            }
+            await conn.execute(
+                "INSERT INTO idempotency_keys (user_id, key, tool_name, request_hash, response) "
+                "VALUES (%s, %s, 'report_missing_delivery', '', %s)",
                 (user_id, idempotency_key, Jsonb(response)),
             )
         return response

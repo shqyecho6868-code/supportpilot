@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     # A change whose sender died is picked up after this time (executor.py).
     action_lease_seconds: float = 30.0
 
+    # Cases that take days (cases.py). The carrier signs its webhook calls with this secret. A forged call
+    # could only make us look at a case early: what the carrier said is always fetched from the carrier.
+    webhook_secret: str = "dev-secret"
+    case_check_seconds: float = 3600.0  # ask the carrier ourselves this often, if no webhook arrives
+    case_remind_after_hours: float = 24.0
+    case_give_up_after_hours: float = 72.0  # nobody answers: a human takes over; also how long a refund waits
+
     # Messages one customer may send per minute; more get a 429 before any model call. 0 disables it.
     rate_limit_per_minute: int = 10
 

@@ -8,6 +8,7 @@ _CHANGES = {
     "update_address": "the shipping address was changed",
     "refund_order": "the order was refunded",
     "create_ticket": "a ticket was opened",
+    "report_missing_delivery": "a case about the missing delivery is open",
 }
 UNKNOWN = "UNKNOWN: the request was sent, but its result is not known yet; the system is checking"
 
@@ -21,7 +22,10 @@ def describe_args(args: dict[str, Any]) -> str:
         )
         return f"{args.get('order_id', '?')} -> {address}"
     # Sorted: the same call reads the same whether it comes from the model or from the database.
-    return ", ".join(f"{k}={v}" for k, v in sorted(args.items()) if k != "description") or "-"
+    return (
+        ", ".join(f"{k}={v}" for k, v in sorted(args.items()) if k not in ("description", "information"))
+        or "-"
+    )
 
 
 def action_log(messages: list[dict[str, Any]]) -> list[str]:

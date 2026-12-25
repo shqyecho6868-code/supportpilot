@@ -32,6 +32,7 @@ _MOVED = re.compile(r"\bI (?:just )?moved to ([^.]+)", re.I)
 _REFUND = re.compile(r"\brefund me\b|\bmy money back\b|\brefund (?:for )?ORD-", re.I)
 _REFUND_STATUS = re.compile(r"\b(did|was|is|where).*\brefund", re.I)
 _LATE = re.compile(r"\b(never arrived|not arrived|hasn't arrived|lost|track)\b", re.I)
+_MISSING = re.compile(r"\bdelivered but\b|\bno one (called|named|by that name)\b|\bturned up\b", re.I)
 _SOURCE = re.compile(r'<source cite="(?P<cite>[^"]+)">\n(?P<text>.*?)\n</source>', re.S)
 _LATEST = re.compile(r"<latest_message>\n(?P<text>.*?)\n</latest_message>", re.S)
 
@@ -119,6 +120,18 @@ class RuleBasedLLM:
         if name == "profile_update":
             note = re.search(r"<note day=.*?>\n(.*?)\n</note>", text, re.S)[1]
             return {"changed": True, "profile": f"Latest: {note}"}
+        if name == "case_step":
+            new = [line for line in text.splitlines() if line.startswith("[NEW ")]
+            if "liability accepted: yes" in text:
+                step = "request_refund"
+            elif "turned up" in new[-1]:
+                step = "close"
+            elif " carrier] " in new[-1]:
+                step = "hand_over" if "investigation is closed" in text else "ask_customer"
+            else:
+                step = "write_to_carrier"
+            message = new[-1].split("] ", 1)[1] if step in ("ask_customer", "write_to_carrier") else ""
+            return {"step": step, "message": message, "reason": f"Rule: {step}."}
         return None
 
     async def respond(
@@ -163,6 +176,8 @@ class RuleBasedLLM:
             )
         if order_match:
             about = {"order_id": order_match.group(0).upper()}
+            if _MISSING.search(text) and any(t["name"] == "report_missing_delivery" for t in tools):
+                return _tool_call("report_missing_delivery", {**about, "information": text})
             for pattern, tool in (
                 (_REFUND_STATUS, "get_refund_status"),
                 (_REFUND, "refund_order"),
@@ -229,6 +244,8 @@ class RuleBasedLLM:
                     lines.append("I couldn't find that in our policies.")
             elif name == "create_ticket":
                 lines.append(f"I've opened ticket {data['ticket_id']}; a human agent will follow up.")
+            elif name == "report_missing_delivery":
+                lines.append(f"{data['case_id']}: {data['next']}")
             elif name == "list_my_orders":
                 summary = ", ".join(f"{o['order_id']} ({o['status']})" for o in data["orders"])
                 lines.append(f"Your orders: {summary}.")

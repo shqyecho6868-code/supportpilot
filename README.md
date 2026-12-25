@@ -107,7 +107,7 @@ flowchart LR
     client["Customer client"] -->|"POST /chat (SSE)"| api["FastAPI"]
     api --> screen["Injection guard + long-term memory recall"]
     subgraph graph["LangGraph, checkpointed in Postgres"]
-        screen --> agent["Support agent (Claude): 10 tools for orders, tracking, refunds, policies, tickets"]
+        screen --> agent["Support agent (Claude): 11 tools for orders, tracking, refunds, policies, tickets, cases"]
         agent -->|"a change"| propose["Policy: allow, ask, refuse or hand to a human"]
         propose --> confirm[["Human confirmation: interrupt, then POST /confirm"]]
         confirm --> agent
@@ -117,8 +117,12 @@ flowchart LR
     confirm --> executor
     executor <--> actions[("Postgres: action_requests")]
     executor --> gateway
+    worker["Case worker: wakes up on messages and timers, Claude decides the next step"] <--> cases[("Postgres: cases, notifications")]
+    worker --> executor
     gateway -->|MCP| tools["MCP tools of the store"]
     tools --> orders[("ParadeDB: orders, tickets")]
+    worker -->|"MCP over HTTP"| commerce
+    commerce -.->|"signed webhook"| api
     tools -->|"MCP over HTTP"| commerce["Payment provider and carrier (mock, own process and books)"]
     tools --> retrieval
     subgraph retrieval["Retrieval pipeline"]
@@ -153,6 +157,10 @@ flowchart LR
   separate problems go to a lead and three specialists who look things up in parallel and only propose
   changes. Everything else stays with the single agent. Jev, a small judging model, decides. Measured: no
   gain up to six problems (and twice the time), 38 against 35 of 42 problems settled at ten or eleven.
+- **Cases that take days** ([docs/cases.md](docs/cases.md)). "Delivered", but the customer has nothing: the
+  agent asks the carrier, sleeps as a row in Postgres, wakes up when a webhook or a customer's message
+  arrives, lets Claude pick the next step, and notifies the customer. Killed with SIGKILL in between, a new
+  process finished the case with one refund. The refund depends on the carrier's system, never on a message.
 - **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
@@ -328,7 +336,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 428 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 443 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -341,6 +349,7 @@ src/supportpilot/
   mcp_server/   MCP tools; the customer's identity comes from the request _meta, never from arguments
   tools.py      ToolGateway and tool registry: the only place tools run; injects identity
   executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
+  cases.py      cases that take days: worker, notifications; webhooks.py: signatures
   remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
   graph/team.py agent team for long complaints; llm/jev.py: Jev, which decides who gets a message
   limits.py     messages per customer, one turn at a time per conversation
@@ -371,6 +380,11 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 | GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
 | GET | `/sessions/search?q=` | full-text search over their own messages |
 | GET | `/actions` | what was changed for the customer, or refused, and the state of it |
+| GET | `/cases`, `/cases/{id}` | cases that take days, and what happened in one |
+| GET | `/notifications`, `/notifications/stream` | unread messages about them; the stream (SSE) also pushes new ones and resumes after `Last-Event-ID` |
+| POST | `/notifications/read` | `{through}`: seen up to this id |
+| POST | `/actions/{id}/confirm` | `{decision}` answers the question in a notification |
+| POST | `/webhooks/carrier` | the carrier has news; signed with `WEBHOOK_SECRET` (`X-Signature`) |
 | GET, DELETE | `/memory` | show, or delete, everything remembered about the customer; conversations are kept |
 | GET | `/health` | Postgres and Redis status |
 

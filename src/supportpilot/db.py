@@ -9,6 +9,8 @@ from psycopg_pool import AsyncConnectionPool
 SQL_DIR = Path(__file__).resolve().parents[2] / "db" / "init"
 
 _DROP_ALL = """
+DROP TABLE IF EXISTS notifications, webhook_events, case_events, cases CASCADE;
+DROP SEQUENCE IF EXISTS case_seq;
 DROP TABLE IF EXISTS action_events, action_requests CASCADE;
 DROP TABLE IF EXISTS customer_facts, customer_profiles, daily_notes, conversation_summaries, messages,
     conversations CASCADE;
@@ -29,7 +31,7 @@ def create_pool(conninfo: str, *, min_size: int = 1, max_size: int = 10) -> Asyn
 
 
 # Tables the API creates itself, so an existing data volume gets them too. Safe to run again.
-_AT_STARTUP = ("05_conversations.sql", "06_actions.sql")
+_AT_STARTUP = ("05_conversations.sql", "06_actions.sql", "07_cases.sql")
 
 
 async def ensure_schema(pool: AsyncConnectionPool) -> None:

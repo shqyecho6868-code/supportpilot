@@ -9,10 +9,16 @@ confirm later with `/confirm <thread_id> <action_id> approve`).
 Earlier conversations: `/sessions` lists them, `/history [session_id]` prints one, `/search <words>`
 searches them, `/open <session_id>` continues one. `/memory` shows what is remembered about you,
 `/actions` what was changed for you and what became of it.
+
+Notifications about cases that take days are pushed while the client runs. `/cases [case_id]` lists the
+cases or shows what happened in one; `/answer <action_id> approve|reject` answers the question in a
+notification.
 """
 
 import argparse
 import json
+import threading
+import time
 import uuid
 
 import httpx
@@ -97,6 +103,29 @@ def ask_to_confirm(client: httpx.Client, user: str, confirmation: dict | None) -
         confirmation = send_confirm(client, user, *ids, choice)
 
 
+def listen(url: str, user: str) -> None:
+    """Print notifications as they arrive. Runs in a thread; reconnects if the server restarts."""
+    headers, last = {"X-User-Id": user}, 0
+    with httpx.Client(base_url=url, headers=headers, timeout=httpx.Timeout(10, read=60)) as client:
+        while True:
+            try:
+                resume = {"Last-Event-ID": str(last)}
+                with client.stream("GET", "/notifications/stream", headers=resume) as resp:
+                    for line in resp.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        n = json.loads(line[5:])
+                        last = n["id"]
+                        print(f"\n\n[notification, {n['case_id']}] {n['text']}")
+                        if n["action_id"]:
+                            print(f"  to answer: /answer {n['action_id']} approve|reject")
+                        print("\nyou> ", end="", flush=True)
+                        client.post("/notifications/read", json={"through": last})
+            except httpx.HTTPError:
+                pass
+            time.sleep(2)
+
+
 def show(client: httpx.Client, user: str, command: str, arg: str, session: str) -> None:
     """The read-only commands about earlier conversations and memory."""
     headers = {"X-User-Id": user}
@@ -111,6 +140,13 @@ def show(client: httpx.Client, user: str, command: str, arg: str, session: str) 
         for a in client.get("/actions", headers=headers).raise_for_status().json()["actions"]:
             note = a["summary"] or a["message"] or ""
             print(f"{a['created_at'][:16]}  {a['tool']} {a['target']}: {a['status']}  {note}")
+    elif command == "/cases" and arg:
+        for e in client.get(f"/cases/{arg}", headers=headers).raise_for_status().json()["events"]:
+            print(f"{e['at'][:19]}  {e['source']:>8}  {e['text']}")
+    elif command == "/cases":
+        for c in client.get("/cases", headers=headers).raise_for_status().json()["cases"]:
+            waiting = f", waiting for the {c['waiting_for']}" if c["waiting_for"] else ""
+            print(f"{c['created_at'][:16]}  {c['id']}  {c['order_id']}: {c['status']}{waiting}")
     elif command == "/memory":
         print(json.dumps(client.get("/memory", headers=headers).raise_for_status().json(), indent=2))
     else:
@@ -135,8 +171,9 @@ def main() -> None:
     session = args.session or uuid.uuid4().hex[:12]
     print(
         f"user={args.user} session={session}  (commands: /sessions, /history, /search, /open, /memory, "
-        "/actions, /confirm <thread_id> <action_id> approve|reject, /quit)"
+        "/actions, /cases, /answer, /confirm <thread_id> <action_id> approve|reject, /quit)"
     )
+    threading.Thread(target=listen, args=(args.url, args.user), daemon=True).start()
 
     with httpx.Client(base_url=args.url, timeout=120) as client:
         while True:
@@ -153,11 +190,21 @@ def main() -> None:
                 session = arg.strip()
                 print(f"now in session {session}")
                 continue
-            if command in ("/sessions", "/history", "/search", "/memory", "/actions"):
+            if command in ("/sessions", "/history", "/search", "/memory", "/actions", "/cases"):
                 try:
                     show(client, args.user, command, arg.strip(), session)
                 except httpx.HTTPStatusError as exc:
                     print(f"[HTTP {exc.response.status_code}] {exc.response.text}")
+                continue
+            if command == "/answer":
+                action_id, _, decision = arg.strip().partition(" ")
+                resp = client.post(
+                    f"/actions/{action_id}/confirm",
+                    json={"decision": decision.strip()},
+                    headers={"X-User-Id": args.user},
+                )
+                ok = resp.status_code == 200
+                print(resp.json()["message"] if ok else f"[HTTP {resp.status_code}] {resp.text}")
                 continue
             if message.startswith("/confirm"):
                 parts = message.split()

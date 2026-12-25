@@ -94,7 +94,8 @@ cannot overwrite a newer one.
 | Situation | Decision |
 |---|---|
 | No movement for 7 days, up to $100, up to $200 per customer in 30 days | ask the customer, then refund |
-| Over a limit; marked as delivered; reported more than 30 days late; already refunded by someone else | ticket for a human |
+| Marked as delivered, and the carrier's system says that it accepts liability ([cases.md](cases.md)) | the same |
+| Over a limit; marked as delivered otherwise; reported more than 30 days late; already refunded by someone else | ticket for a human |
 | Still moving; not charged yet; already refunded; refund in progress | no, with the reason |
 | Three refunds in a row without an answer from the provider | pause (circuit breaker), then let one through |
 | Provider or carrier not reachable before the question | nothing is done; try again later |

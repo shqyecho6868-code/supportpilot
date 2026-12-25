@@ -57,14 +57,17 @@ class RefundFacts:
     earlier: str | None = None  # status of another refund of this order that was or may have been made
     refunded_cents: int = 0  # by this customer within the window, results still unknown included
     provider_failing: bool = False  # circuit breaker
+    carrier_liable: bool = False  # the carrier's own system says that it lost or misdelivered the package
 
 
 def money(cents: int) -> str:
     return f"${cents / 100:,.2f}"
 
 
-def lost_package(shipment: Shipment, now: dt.datetime) -> Decision:
+def lost_package(shipment: Shipment, now: dt.datetime, *, carrier_liable: bool = False) -> Decision:
     """The store's rule for lost packages, from the carrier's scans and never from what anyone says."""
+    if shipment.status == "delivered" and carrier_liable:
+        return Decision("confirm", "carrier_liable", "The carrier accepts that it misdelivered the package.")
     if shipment.status == "delivered":
         return Decision(
             "human",
@@ -96,7 +99,7 @@ def lost_package(shipment: Shipment, now: dt.datetime) -> Decision:
 
 
 def decide_refund(facts: RefundFacts, limits: RefundLimits) -> Decision:
-    """Full refund of an order whose package is lost."""
+    """Full refund of an order whose package is lost, or was misdelivered as the carrier admits."""
     if facts.earlier == "succeeded":
         return Decision("deny", "already_refunded", f"Order {facts.order_id} was already refunded.")
     if facts.earlier:
@@ -115,7 +118,7 @@ def decide_refund(facts: RefundFacts, limits: RefundLimits) -> Decision:
         )
     if facts.shipment is None:
         return Decision("human", "no_tracking", "There is no tracking information for this order.")
-    lost = lost_package(facts.shipment, facts.now)
+    lost = lost_package(facts.shipment, facts.now, carrier_liable=facts.carrier_liable)
     if lost.verdict != "confirm":
         return lost
     if facts.payment is None:
@@ -143,17 +146,15 @@ def decide_refund(facts: RefundFacts, limits: RefundLimits) -> Decision:
             f"With this one the customer's refunds in {limits.window_days} days would pass the "
             f"{money(limits.per_customer_cents)} limit for automatic refunds.",
         )
-    return Decision(
-        "confirm",
-        "lost",
-        lost.message,
-        {
-            "payment_id": facts.payment["id"],
-            "amount_cents": amount,
-            "currency": facts.payment["currency"],
-            "refund_to": facts.payment["method"],
-        },
-    )
+    terms = {
+        "payment_id": facts.payment["id"],
+        "amount_cents": amount,
+        "currency": facts.payment["currency"],
+        "refund_to": facts.payment["method"],
+    }
+    if lost.code == "carrier_liable":
+        terms["reason"] = lost.message
+    return Decision("confirm", lost.code, lost.message, terms)
 
 
 def decide_address(order: dict[str, Any], address: dict[str, Any]) -> Decision:

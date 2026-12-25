@@ -45,9 +45,11 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from supportpilot.actions import action_log
+from supportpilot.cases import CaseStore
 from supportpilot.executor import Executor
 from supportpilot.graph.prompts import (
     ACTION_LOG_PREFIX,
+    CASES_CONTEXT,
     CHITCHAT_PROMPT,
     CONVERSATION_SUMMARY_CONTEXT,
     CUSTOMER_PROFILE_CONTEXT,
@@ -127,6 +129,7 @@ class GraphDeps:
     injection_guard: bool = True
     long_term: LongTermMemory = NullLongTermMemory()
     profiles: CustomerProfiles | None = None  # facts and profile given to the agents
+    cases: CaseStore | None = None  # investigations that take days, told to the agents
     # "routed": router + specialist agents (production). "single": one agent with every tool.
     architecture: Literal["routed", "single", "team"] = "routed"
     jev: Jev | None = None  # decides what goes to the team; None: nothing does
@@ -164,6 +167,8 @@ def _turn_context(state: TurnState) -> str | None:
         parts.append(LONG_TERM_MEMORY_CONTEXT.format(notes="\n".join(f"- {n}" for n in notes)))
     if (summary := state.get("summary")) and not scan(summary).flagged:
         parts.append(CONVERSATION_SUMMARY_CONTEXT.format(summary=summary))
+    if cases := state.get("cases"):
+        parts.append(CASES_CONTEXT.format(cases=cases))
     if reports := state.get("reports"):
         parts.append(render_reports(state["problems"], reports))
     if (verdict := state.get("injection")) and verdict.get("flagged"):
@@ -285,6 +290,8 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         updates["long_term"] = await deps.long_term.recall(state["user_id"], state["user_message"])
         if deps.profiles is not None:
             updates["profile"] = await deps.profiles.context(state["user_id"])
+        if deps.cases is not None:
+            updates["cases"] = await deps.cases.context(state["user_id"])
         return updates
 
     async def router(state: TurnState) -> dict[str, Any]:

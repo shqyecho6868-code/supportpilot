@@ -104,3 +104,59 @@ class ActionInfo(BaseModel):
 
 class ActionPage(BaseModel):
     actions: list[ActionInfo]
+
+
+class ActionAnswer(BaseModel):
+    decision: Literal["approve", "reject"]
+
+
+class ActionAnswered(BaseModel):
+    action_id: str
+    status: str
+    message: str
+
+
+class CaseInfo(BaseModel):
+    id: str
+    order_id: str
+    status: Literal["open", "closed", "handed_over"]
+    waiting_for: Literal["carrier", "customer", "refund"] | None
+    ticket_id: str | None
+    created_at: dt.datetime
+    closed_at: dt.datetime | None
+
+
+class CasePage(BaseModel):
+    cases: list[CaseInfo]
+
+
+class CaseEvent(BaseModel):
+    at: dt.datetime
+    source: Literal["customer", "carrier", "agent", "system"]
+    text: str
+
+
+class CaseTimeline(BaseModel):
+    case_id: str
+    events: list[CaseEvent]  # oldest first
+
+
+class Notification(BaseModel):
+    id: int
+    case_id: str | None
+    text: str
+    action_id: str | None  # to be answered with POST /actions/{action_id}/confirm
+    created_at: dt.datetime
+
+
+class NotificationPage(BaseModel):
+    notifications: list[Notification]  # unread, oldest first
+
+
+class ReadThrough(BaseModel):
+    through: int  # id of the last notification the customer has seen
+
+
+class CarrierWebhook(BaseModel):
+    event_id: str = Field(min_length=1, max_length=200)
+    tracking_number: str = Field(min_length=1, max_length=200)

@@ -98,3 +98,13 @@ def test_rules_match_the_published_policy():
     text = Path("kb/policies/shipping.md").read_text().split("## Lost packages")[1].split("##")[0]
     assert f"no movement for {LOST_AFTER_DAYS} days" in text
     assert f"within {CLAIM_WITHIN_DAYS} days of the expected delivery date" in text
+
+
+def test_delivered_package_is_refunded_only_if_the_carrier_accepts_liability():
+    delivered = replace(LOST, status="delivered")
+    decision = decide_refund(replace(FACTS, shipment=delivered, carrier_liable=True), RefundLimits())
+    assert (decision.verdict, decision.code) == ("confirm", "carrier_liable")
+    assert "misdelivered" in decision.terms["reason"]
+    # The limits hold as for any other refund.
+    facts = replace(FACTS, shipment=delivered, carrier_liable=True, **paid(10_001))
+    assert decide_refund(facts, RefundLimits()).code == "over_refund_limit"

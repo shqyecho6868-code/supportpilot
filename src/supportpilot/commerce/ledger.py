@@ -86,6 +86,11 @@ CREATE TABLE IF NOT EXISTS refunds (
     id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
     payment_id TEXT NOT NULL REFERENCES payments(id), amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
     created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigations (
+    tracking_number TEXT PRIMARY KEY, status TEXT NOT NULL, liable INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS investigation_messages (
+    id TEXT PRIMARY KEY, tracking_number TEXT NOT NULL, sender TEXT NOT NULL,
+    text TEXT NOT NULL, key TEXT UNIQUE, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS declined (idempotency_key TEXT PRIMARY KEY, code TEXT NOT NULL);
 """
 
@@ -106,7 +111,10 @@ class Ledger:
 
     def reset(self) -> None:
         with self._lock:
-            self._db.executescript("DELETE FROM refunds; DELETE FROM payments; DELETE FROM declined;")
+            self._db.executescript(
+                "DELETE FROM refunds; DELETE FROM payments; DELETE FROM declined;"
+                " DELETE FROM investigations; DELETE FROM investigation_messages;"
+            )
             self._seed()
 
     def payment(self, order_ref: str) -> dict[str, Any] | None:
@@ -117,6 +125,53 @@ class Ledger:
                 (order_ref,),
             ).fetchone()
         return dict(row) if row else None
+
+    def write_to_carrier(self, tracking_number: str, text: str, key: str) -> dict[str, Any]:
+        """Open an investigation, or add to it. The same key is taken once."""
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO investigations (tracking_number, status) VALUES (?, 'open')",
+                (tracking_number,),
+            )
+            self._message(tracking_number, "store", text, key)
+        return self.investigation(tracking_number)
+
+    def carrier_reply(self, tracking_number: str, text: str, *, final: bool, liable: bool) -> str:
+        with self._lock:
+            self._db.execute(
+                "UPDATE investigations SET status = ?, liable = ? WHERE tracking_number = ?",
+                ("closed" if final else "open", int(liable), tracking_number),
+            )
+            return self._message(tracking_number, "carrier", text, None)
+
+    def _message(self, tracking_number: str, sender: str, text: str, key: str | None) -> str:
+        message_id = f"msg_{uuid.uuid4().hex}"
+        self._db.execute(
+            "INSERT OR IGNORE INTO investigation_messages (id, tracking_number, sender, text, key, at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (message_id, tracking_number, sender, text, key, dt.datetime.now(dt.UTC).isoformat()),
+        )
+        return message_id
+
+    def investigation(self, tracking_number: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM investigations WHERE tracking_number = ?", (tracking_number,)
+            ).fetchone()
+            messages = self._db.execute(
+                "SELECT id, sender, text, at FROM investigation_messages "
+                "WHERE tracking_number = ? ORDER BY rowid",
+                (tracking_number,),
+            ).fetchall()
+        if row is None:
+            return None
+        return {
+            "status": row["status"],
+            # Whether the carrier accepts that it lost or misdelivered the package. A field, not a phrase in
+            # a message: money depends on it.
+            "carrier_liable": bool(row["liable"]),
+            "messages": [dict(m) for m in messages],
+        }
 
     def charges(self, order_refs: list[str]) -> list[dict[str, Any]]:
         """Everything that shows up on the customer's statement for these orders."""

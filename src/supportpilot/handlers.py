@@ -122,6 +122,15 @@ class TicketHandler:
         return "no ticket was opened"
 
 
+class CaseHandler(TicketHandler):
+    """Reporting a missing delivery: like a ticket, a row of our own that needs no question."""
+
+    def describe(self, action: Action) -> str:
+        if action["status"] == "succeeded":
+            return f"case {action['result']['case_id']} is open"
+        return "no case was opened"
+
+
 @dataclass(frozen=True)
 class RefundHandler:
     pool: AsyncConnectionPool
@@ -148,6 +157,7 @@ class RefundHandler:
                 "deny", "order_not_found", f"Order {args.get('order_id')} was not found on your account."
             )
         shipment = payment = None
+        liable = False
         try:
             if order["tracking_number"]:
                 found = await self.remote.carrier.read(
@@ -156,6 +166,11 @@ class RefundHandler:
                 shipment = found["shipment"]
                 payment = (await self.remote.payments.read("get_payment", {"order_ref": order_id}))["payment"]
             shipment = Shipment.parse(shipment) if shipment else None
+            if shipment and shipment.status == "delivered":
+                found = await self.remote.carrier.read(
+                    "get_investigation", {"tracking_number": order["tracking_number"]}
+                )
+                liable = bool(found["investigation"]) and found["investigation"]["carrier_liable"] is True
         except (RemoteError, KeyError, TypeError, ValueError):  # no answer, or none that can be read
             return Decision(
                 "deny",
@@ -163,7 +178,7 @@ class RefundHandler:
                 "The carrier or the payment provider cannot be reached, so this cannot be checked right "
                 "now. Nothing was done. The customer can try again in a few minutes.",
             )
-        return {"order": order, "shipment": shipment, "payment": payment}
+        return {"order": order, "shipment": shipment, "payment": payment, "carrier_liable": liable}
 
     async def decide(
         self, conn: AsyncConnection, action: Action, facts: dict[str, Any] | Decision
@@ -195,6 +210,7 @@ class RefundHandler:
                 order_status=facts["order"]["status"],
                 shipment=facts["shipment"],
                 payment=facts["payment"],
+                carrier_liable=facts["carrier_liable"],
                 provider_failing=await self._provider_failing(conn),
                 **own,
             ),
@@ -280,7 +296,7 @@ class RefundHandler:
             ),
             "amount": amount,
             "refund_to": terms["refund_to"],
-            "reason": "The package is lost.",
+            "reason": terms.get("reason", "The package is lost."),
         }
 
     def describe(self, action: Action) -> str:
@@ -302,6 +318,7 @@ def build_handlers(
     return {
         "update_address": AddressHandler(pool, gateway),
         "create_ticket": TicketHandler(pool),
+        "report_missing_delivery": CaseHandler(pool),
         "refund_order": RefundHandler(
             pool,
             remote,

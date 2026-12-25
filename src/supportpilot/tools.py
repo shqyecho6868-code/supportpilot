@@ -45,6 +45,7 @@ TOOLS: dict[str, ToolSpec] = {
     "list_my_tickets": ToolSpec("read"),
     "search_policy": ToolSpec("read", timeout_seconds=60),  # reranks on the CPU
     "create_ticket": ToolSpec("write"),
+    "report_missing_delivery": ToolSpec("write"),
     "update_address": ToolSpec("confirm"),
     "refund_order": ToolSpec("confirm"),
 }

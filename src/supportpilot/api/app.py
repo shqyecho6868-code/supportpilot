@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg_pool import AsyncConnectionPool
+from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sse_starlette import EventSourceResponse
@@ -35,15 +36,24 @@ from supportpilot.actions import (
     paused_action_log,
 )
 from supportpilot.api.schemas import (
+    ActionAnswer,
+    ActionAnswered,
     ActionPage,
+    CarrierWebhook,
+    CasePage,
+    CaseTimeline,
     ChatRequest,
     ConfirmRequest,
     ConfirmResponse,
     CustomerMemory,
     MessagePage,
+    Notification,
+    NotificationPage,
+    ReadThrough,
     SearchPage,
     SessionPage,
 )
+from supportpilot.cases import CaseStore, CaseWorker
 from supportpilot.config import Settings, get_settings
 from supportpilot.conversations import ConversationStore, SessionOwnershipError
 from supportpilot.db import create_pool, ensure_schema
@@ -72,6 +82,7 @@ from supportpilot.profile import CustomerProfiles
 from supportpilot.remote import RemoteServers
 from supportpilot.summarizer import ConversationSummarizer
 from supportpilot.tools import ToolGateway
+from supportpilot.webhooks import valid
 
 log = logging.getLogger("supportpilot")
 
@@ -90,6 +101,7 @@ class AppContext:
     summarizer: ConversationSummarizer
     profiles: CustomerProfiles
     executor: Executor
+    cases: CaseStore
     extractor: IdleExtractor | None  # None: extraction is off, or runs after every turn
 
 
@@ -184,6 +196,16 @@ def create_app(
             jev = None
             if settings.agent_architecture == "team" and settings.typesafe_api_key:
                 jev = Jev(settings.typesafe_api_key, model=settings.jev_model, url=settings.jev_url)
+            cases = CaseStore(pool)
+            case_worker = CaseWorker(
+                pool,
+                llm_client,
+                servers,
+                executor,
+                check_seconds=settings.case_check_seconds,
+                remind_after=dt.timedelta(hours=settings.case_remind_after_hours),
+                give_up_after=dt.timedelta(hours=settings.case_give_up_after_hours),
+            )
             deps = GraphDeps(
                 llm=llm_client,
                 tools=gateway,
@@ -198,6 +220,7 @@ def create_app(
                 injection_guard=settings.injection_guard,
                 long_term=lt_memory,
                 profiles=profiles,
+                cases=cases,
                 architecture=settings.agent_architecture,
                 jev=jev,
                 team_threshold=settings.team_threshold,
@@ -221,13 +244,18 @@ def create_app(
                 ),
                 profiles,
                 executor,
+                cases,
                 extractor,
             )
-            workers = {asyncio.create_task(executor.run_forever())}
+            workers = {
+                asyncio.create_task(executor.run_forever()),
+                asyncio.create_task(case_worker.run_forever()),
+            }
             if extractor:
                 workers.add(asyncio.create_task(extractor.run()))
             yield
             executor.stop()
+            case_worker.stop()
             if extractor:
                 extractor.stop()
             # Work cut off here keeps its lease and is picked up again after it expires.
@@ -644,6 +672,98 @@ def create_app(
     ) -> ActionPage:
         """The changes the customer asked for, newest first, and what became of them."""
         return ActionPage(actions=await ctx.executor.list(user_id))
+
+    # -- cases that take days: the customer is told when something happens --------------------------------
+
+    @app.post("/webhooks/carrier")
+    async def carrier_webhook(
+        request: Request,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        x_signature: Annotated[str | None, Header()] = None,
+    ) -> dict[str, str]:
+        """The carrier has news about a package. Only wakes the case; the worker fetches the news itself."""
+        body = await request.body()
+        if not valid(ctx.settings.webhook_secret, body, x_signature):
+            raise HTTPException(401, "Invalid signature")
+        try:
+            event = CarrierWebhook.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid event") from None
+        new = await ctx.cases.ring(event.event_id, event.tracking_number)
+        return {"status": "accepted" if new else "already known"}
+
+    @app.post("/actions/{action_id}/confirm")
+    async def confirm_action(
+        action_id: str,
+        body: ActionAnswer,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+    ) -> ActionAnswered:
+        """Answer the question in a notification. There is no paused chat turn behind it, unlike /confirm."""
+        if "\x00" in action_id or not await ctx.cases.owns_action(user_id, action_id):
+            raise HTTPException(404, "Unknown action")
+        action = await ctx.executor.confirm(action_id, user_id=user_id, approve=body.decision == "approve")
+        await ctx.cases.wake_for_action(action_id)
+        message = {
+            "succeeded": f"Done: {action['summary']}.",
+            "rejected": "Nothing was changed.",
+            "expired": "This question has expired. Nothing was changed.",
+            "superseded": "A newer request replaced this one. Nothing was changed by this one.",
+            "executing": "The result is being checked. You do not have to ask again.",
+            "unknown": "The request was sent and the result is being checked. You do not have to ask again.",
+        }.get(action["status"], action["message"] or "This could not be done.")
+        return ActionAnswered(action_id=action_id, status=action["status"], message=message)
+
+    @app.get("/cases")
+    async def cases(
+        ctx: Annotated[AppContext, Depends(get_ctx)], user_id: Annotated[str, Depends(current_user)]
+    ) -> CasePage:
+        return CasePage(cases=await ctx.cases.of_customer(user_id))
+
+    @app.get("/cases/{case_id}")
+    async def case_timeline(
+        case_id: str,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+    ) -> CaseTimeline:
+        events = None if "\x00" in case_id else await ctx.cases.timeline(user_id, case_id)
+        if events is None:
+            raise HTTPException(404, "Unknown case")
+        return CaseTimeline(case_id=case_id, events=events)
+
+    @app.get("/notifications")
+    async def notifications(
+        ctx: Annotated[AppContext, Depends(get_ctx)], user_id: Annotated[str, Depends(current_user)]
+    ) -> NotificationPage:
+        return NotificationPage(notifications=await ctx.cases.notifications(user_id))
+
+    @app.post("/notifications/read", status_code=204)
+    async def notifications_read(
+        body: ReadThrough,
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+    ) -> None:
+        await ctx.cases.mark_read(user_id, body.through)
+
+    @app.get("/notifications/stream")
+    async def notification_stream(
+        ctx: Annotated[AppContext, Depends(get_ctx)],
+        user_id: Annotated[str, Depends(current_user)],
+        last_event_id: Annotated[int, Header()] = 0,
+    ) -> EventSourceResponse:
+        """Unread notifications, then new ones as they are written. The browser opened this connection, so
+        the server can use it. A reconnecting browser sends the last id it saw and misses nothing."""
+
+        async def events() -> AsyncIterator[dict[str, str]]:
+            seen = last_event_id
+            while True:
+                for n in await ctx.cases.notifications(user_id, after=seen):
+                    seen = n["id"]
+                    data = Notification.model_validate(n).model_dump_json()
+                    yield {"event": "notification", "id": str(seen), "data": data}
+                await asyncio.sleep(1)  # any instance may have written it, so the database is asked
+
+        return EventSourceResponse(events())
 
     @app.get("/memory")
     async def show_memory(
