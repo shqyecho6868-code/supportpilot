@@ -221,7 +221,14 @@ def build_mcp_server(
             }
             for r in rows
         ]
-        return {"order_id": order["id"], "refund_requests": requests}
+        status = {"order_id": order["id"], "refund_requests": requests}
+        if order["status"] in ("pending", "cancelled"):
+            status["note"] = (
+                f"This order is {order['status']} and was never charged: a card is only authorized until the "
+                "order ships. There is nothing to refund and nothing for a human to do; the bank releases "
+                "the authorization by itself. See the refund policy for how long that takes."
+            )
+        return status
 
     @server.tool(annotations=CHANGE)
     async def refund_order(

@@ -591,7 +591,10 @@ class Executor:
         """(content, is_error) of the tool call that asked for this action."""
         status = action["status"]
         if status == "succeeded":
-            return json.dumps(action["result"]), False
+            result = action["result"]
+            if TOOLS[action["tool"]].risk == "confirm":  # the model did not see the customer being asked
+                result = {**result, "confirmed_by": "the customer, at the confirmation step"}
+            return json.dumps(result), False
         if status in ("approved", *OPEN):
             return json.dumps({"status": "unknown", "explanation": UNKNOWN_RESULT}), False
         text = {

@@ -50,6 +50,11 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Latency per turn p50 / p95 (evaluation run without long-term memory; 133 turns, in-process, reranker on a laptop CPU) | **2.38 s / 6.19 s** |
 | Cost per turn, with long-term memory (158 turns through the API) | **$0.00072**, down from $0.00183 ([mem0](#cost-and-latency)) |
 
+Since then the agent has learned to refund lost packages, and 12 refund cases were added. One run of all 129
+on 2026-12-25: **121 / 129**, with the 117 above at 110 as before. After every case the payment provider's
+books are checked: **no refund that was not expected, and none twice**
+([details](docs/eval-report.md#refunds-and-the-action-executor-129-cases-2026-12-25)).
+
 **One agent beat a router on the same 117 cases** (two runs each, before any prompt tuning;
 [details](docs/eval-report.md#single-agent-vs-router--specialist-agents)):
 
@@ -233,13 +238,13 @@ extra model calls per policy question and 1.5 to 2.5 s more per case. It stays b
 identical runs, close to a 5-point threshold. A metric regresses only when it is worse than the
 baseline by more than max(5 points, 1.5 cases' worth); a first-run regression triggers one
 automatic re-run, and the gate fails only for metrics that regress in both. Validated both ways on
-the current 23-case CI gate: unchanged code passes, and replacing the agent's prompt with "Do not
+the 23-case CI gate of that time: unchanged code passes, and replacing the agent's prompt with "Do not
 use any tools." fails in both runs (task completion 5/23, -69.6 points;
 [details](docs/eval-report.md#ci-subset-gate-re-validated-on-the-p5-gate-2026-11-30)).
 
 **Why production defaults to Sonnet and development to Haiku.** Haiku 5.5 is 20 times cheaper
 ($0.10 / $0.50 per million input / output tokens vs. $2 / $10), which keeps the loops that run
-hundreds of calls cheap: a full 117-case evaluation is about $0.14 and the PR gate about $0.03.
+hundreds of calls cheap: a full 129-case evaluation is about $0.15 and the PR gate about $0.03.
 Every number in this README was measured with Haiku as the agent, so it is a floor for Sonnet,
 which production uses for harder conversations and long tool chains. The main model falls back to
 Haiku on errors, and Sonnet's policy declines go to the API's server-side fallback
@@ -255,7 +260,7 @@ architecture than the baseline.
 
 ## Known limitations
 
-- **The evaluation set is synthetic.** 117 cases written with AI assistance by the same author as
+- **The evaluation set is synthetic.** 129 cases written with AI assistance by the same author as
   the policy documents and the guard patterns. Questions and documents share vocabulary; real customer phrasing will be harder,
   and real conversations should replace a share of the set once available.
 - **The single-agent prompt was tuned twice on this same evaluation set** after the comparison,
@@ -268,7 +273,7 @@ architecture than the baseline.
   the cases count as a failure. No protected data is involved.
 - **Authentication is mocked.** The `X-User-Id` header is trusted as the signed-in customer; a real
   deployment would derive it from a session or token at the edge.
-- **Small samples.** 117 cases, 33 policy answers, 22 memory scenarios: one case moves a rate by
+- **Small samples.** 129 cases, 33 policy answers, 22 memory scenarios: one case moves a rate by
   1, 3 and 4.5 points. Differences below that are reported as noise.
 - **Latency was measured in-process on one laptop**, not under concurrent load, and Sonnet itself
   was not evaluated end to end; it was used once as a stricter grader of Haiku's answers.
@@ -319,7 +324,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 393 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 395 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -344,7 +349,7 @@ src/supportpilot/
   observability.py  Langfuse tracing (no-op without keys)
   evals/        eval runner, metrics and judges (supportpilot-eval)
 kb/policies/    policy documents (source of truth); kb/contexts.json: cached chunk contexts
-evals/          golden.jsonl (117 cases), memory.jsonl, baselines, CI subset, results-archive/
+evals/          golden.jsonl (129 cases), memory.jsonl, baselines, CI subset, results-archive/
 db/init/        schema and seed SQL (mock customers and orders)
 scripts/        chat client, KB ingestion, DB reset, memory benchmark, turn stats, demo recorder
 tests/          pytest suite
@@ -375,7 +380,7 @@ uv run supportpilot-memory --date 2026-12-24    # up to and including one day
 ## Evaluation and CI
 
 ```bash
-uv run supportpilot-eval run                     # full eval (117 cases), per-type table, tokens and cost
+uv run supportpilot-eval run                     # full eval (129 cases), per-type table, tokens and cost
 uv run supportpilot-eval run --architecture routed   # the router + specialists design, for comparison
 uv run supportpilot-eval compare                 # vs. evals/baseline.json, exit 1 on a reproducible regression
 uv run supportpilot-eval ablation                # retrieval ablation
@@ -386,7 +391,7 @@ uv run python scripts/turn_stats.py --send       # per-turn tokens, cost and lat
 
 **CI** (`.github/workflows/ci.yml`): every push runs ruff and the offline test suite (a
 deterministic stand-in for Claude, against ParadeDB and Redis service containers). Pull requests
-then run the eval gate: a 23-case subset covering all seven ticket types, the confirmation flow,
+then run the eval gate: a 26-case subset covering all seven ticket types, the confirmation flow, refunds,
 live multi-turn conversations, isolation and injection, with Haiku as agent and grader (about
 $0.03), compared with
 `evals/baseline-ci.json`. The gate reranks with `jina-reranker-v1-tiny-en` to stay fast (see

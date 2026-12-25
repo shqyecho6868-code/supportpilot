@@ -308,3 +308,24 @@ async def test_summary_made_meanwhile_is_corrected(api, commerce):
     summary = (await store.window("s")).summary
     assert summary.startswith("Refund of ORD-6001: being checked.")
     assert "[Update: the refund of $31.98 for ORD-6001" in summary
+
+
+async def test_order_that_was_never_charged_needs_no_refund(api, gateway):
+    result = await gateway.call("get_refund_status", {"order_id": "ORD-2002"}, user_id="cust_002")
+    assert "never charged" in result.content
+    result = await gateway.call("get_refund_status", {"order_id": "ORD-6001"}, user_id=FRANK)
+    assert "note" not in result.content
+
+
+async def test_agent_is_told_that_the_customer_confirmed(make_client):
+    seen = []
+
+    class Spy(RuleBasedLLM):
+        async def respond(self, system, messages, *args, **kwargs):
+            seen.append(str(messages[-1]["content"]))
+            return await super().respond(system, messages, *args, **kwargs)
+
+    client, _ = await make_client(llm=Spy(), agent_architecture="single")
+    question = (await _refund(client))["confirmation"]
+    await confirm(client, FRANK, question["thread_id"], "approve")
+    assert "confirmed_by" in seen[-1]
