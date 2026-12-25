@@ -251,7 +251,18 @@ class Executor:
         if action is None or action["user_id"] != user_id:
             raise LookupError(action_id)
         if action["status"] != "pending_confirmation":
-            return await self.current(action_id)
+            action = await self.current(action_id)
+            if action["status"] in OPEN:
+                # Someone else is still sending it. This caller will say "being checked": have that
+                # corrected, unless the result has arrived just now.
+                async with self._pool.connection() as conn:
+                    await conn.execute(
+                        "UPDATE action_requests SET announce = TRUE WHERE id = %s "
+                        "AND status IN ('executing', 'unknown')",
+                        (action_id,),
+                    )
+                action = await self.get(action_id)
+            return action
         handler = self._handlers[action["tool"]]
         facts = await handler.gather(user_id, action["args"]) if approve else None
         started = None

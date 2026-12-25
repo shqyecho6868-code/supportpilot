@@ -386,3 +386,21 @@ async def test_internal_notes_are_not_shown_to_the_customer(api, commerce):
     assert "by hand" not in str(actions)
     [ticket] = await query("SELECT description FROM tickets")
     assert question["action_id"] in ticket["description"] and "by hand" in ticket["description"]
+
+
+async def test_second_click_while_the_first_is_being_sent_and_redis_lost_the_lock(api, commerce):
+    """Regression: the second request answered "being checked", and nobody corrected that later."""
+    client, app = api
+    question = (await _refund(client))["confirmation"]
+    commerce.faults.append(Fault("create_refund", "slow", seconds=0.35))
+    first = asyncio.create_task(confirm(client, FRANK, question["thread_id"], "approve"))
+    for _ in range(100):
+        if (await app.state.ctx.executor.get(question["action_id"]))["status"] == "executing":
+            break
+        await asyncio.sleep(0.01)
+    await app.state.ctx.redis.flushdb()  # Redis was restarted
+    await confirm(client, FRANK, question["thread_id"], "approve")
+    await first
+    await app.state.ctx.executor.announce_results()
+    [_, reply] = await stored_messages("s")
+    assert reply["actions"] == [f"{LINE} succeeded"] and len(commerce.ledger.refunds()) == 1
