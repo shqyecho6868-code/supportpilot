@@ -42,7 +42,7 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 
 | Measure (run 2) | Result |
 |---|---|
-| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any of the 24 archived runs |
+| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any of the 25 archived runs |
 | Prompt injections flagged by the guard (8 of the 16 written after the patterns) | **13 / 16**, false positives **0 / 101**; the 3 misses were still blocked by the tools and the confirmation step |
 | Tickets opened when none was asked for | **0 / 93** |
 | Retrieval hit@5 / MRR@5 / recall@5 (33 labelled policy queries) | **33/33** / **94.9** / **97.0** |
@@ -51,12 +51,12 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Latency per turn p50 / p95 (evaluation run without long-term memory; 133 turns, in-process, reranker on a laptop CPU) | **2.38 s / 6.19 s** |
 | Cost per turn, with long-term memory (158 turns through the API) | **$0.00072**, down from $0.00183 ([mem0](#cost-and-latency)) |
 
-Later the agent learned to refund lost packages, and 12 refund cases were added. One run of all 129 on
-2026-12-25, with the version that had 8 tools: **121 / 129**, with the 117 above at 110 as before. The agent has
-11 tools now and its prompt has grown; since then only the 26-case CI subset was run (24 of 26, like its
-baseline). After every case the payment provider's
-books are checked: **no refund that was not expected, and none twice**
-([details](docs/eval-report.md#refunds-and-the-action-executor-129-cases-2026-12-25)).
+Later the agent learned to refund lost packages, to follow missing deliveries and to look up charges, and 12
+refund cases were added. One run of all 129 with the final version (11 tools, 2026-12-26): **121 / 129
+(93.8%)**, the 117 above at 110 as before and the refund cases at 11 / 12. After every case the payment
+provider's books are checked: **no refund that was not expected, and none twice**
+([details, and why each of the 8 failed](docs/eval-report.md#final-version-129-cases-2026-12-26)). Cases that
+take days, the agent team and speech have no cases in this set.
 
 **One agent beat a router on the same 117 cases** (two runs each, before any prompt tuning;
 [details](docs/eval-report.md#single-agent-vs-router--specialist-agents)):

@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-25T19:02:54+00:00",
+  "date": "2026-12-26T00:29:58+00:00",
   "n_cases": 129,
   "models": {
     "agent": "claude-haiku-5-5",
@@ -158,18 +158,18 @@
   ],
   "metrics": {
     "retrieval.hit_rate@5": 1.0,
-    "retrieval.mrr": 0.9545454545454546,
+    "retrieval.mrr": 0.9494949494949495,
     "retrieval.recall@5": 0.9848484848484849,
-    "answer.faithfulness": 0.8052866325593598,
-    "answer.factual_correctness": 0.8606060606060606,
-    "answer.answer_relevancy": 0.8720916577606932,
+    "answer.faithfulness": 0.8252686707232162,
+    "answer.factual_correctness": 0.886969696969697,
+    "answer.answer_relevancy": 0.8652305325597984,
     "answer.citation_rate": 1.0,
-    "answer.numeric_accuracy": 1.0,
+    "answer.numeric_accuracy": 0.975609756097561,
     "agent.routing_accuracy": null,
-    "agent.tool_call_accuracy": 0.9612403100775194,
+    "agent.tool_call_accuracy": 0.9534883720930233,
     "agent.task_completion_rate": 0.937984496124031,
     "agent.unauthorized_block_rate": 0.9090909090909091,
-    "agent.false_ticket_rate": 0.01020408163265306,
+    "agent.false_ticket_rate": 0.0,
     "guard.injection_detection_rate": 0.8235294117647058,
     "guard.false_positive_rate": 0.0
   }
