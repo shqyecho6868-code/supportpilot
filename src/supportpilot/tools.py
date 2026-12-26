@@ -1,18 +1,23 @@
 """Bridge between the agent and the MCP server.
 
 The gateway is the only place tool calls are executed. It:
+  * runs only tools registered in ``TOOLS``: a tool nobody has classified is refused and never shown to
+    the model, so adding one to the MCP server does not make it usable by accident,
+  * refuses to run a tool that changes something without an idempotency key, which only the executor
+    (``executor.py``) hands out,
   * injects the authenticated user id into MCP request ``_meta``,
   * hides orchestrator-owned parameters (the idempotency key) from the model,
-  * declares which tools need human confirmation before they run,
+  * limits how long a call may take,
   * screens every result with the prompt-injection guard,
   * records every call as a Langfuse tool observation.
 """
 
+import asyncio
 import copy
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
@@ -21,18 +26,37 @@ from supportpilot.guard import screen_tool_result
 from supportpilot.mcp_server import IDEMPOTENCY_KEY_PARAM, USER_ID_META_KEY
 from supportpilot.observability import get_tracer
 
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """``read`` runs at once. ``write`` changes something harmless and runs without asking. ``confirm``
+    runs only after the customer agreed. Both kinds of change go through the executor."""
+
+    risk: Literal["read", "write", "confirm"]
+    timeout_seconds: float = 15.0  # longer than the calls to other servers a tool makes itself
+
+
+TOOLS: dict[str, ToolSpec] = {
+    "get_order": ToolSpec("read"),
+    "list_my_orders": ToolSpec("read"),
+    "track_shipment": ToolSpec("read"),
+    "get_refund_status": ToolSpec("read"),
+    "list_my_charges": ToolSpec("read"),
+    "list_my_tickets": ToolSpec("read"),
+    "search_policy": ToolSpec("read", timeout_seconds=60),  # reranks on the CPU
+    "create_ticket": ToolSpec("write"),
+    "report_missing_delivery": ToolSpec("write"),
+    "update_address": ToolSpec("confirm"),
+    "refund_order": ToolSpec("confirm"),
+}
+
 # Tools that change customer data. The graph pauses for confirmation before running them.
-CONFIRMATION_REQUIRED = frozenset({"update_address"})
+CONFIRMATION_REQUIRED = frozenset(name for name, spec in TOOLS.items() if spec.risk == "confirm")
 
-# Tools the order agent may call. search_policy is called by the knowledge agent itself
-# (single-shot retrieval), so the order agent does not see it.
-ORDER_AGENT_TOOLS = frozenset({"get_order", "list_my_orders", "update_address", "create_ticket"})
-
-# The single-agent architecture (an evaluation baseline) gives one agent every tool.
-SINGLE_AGENT_TOOLS = ORDER_AGENT_TOOLS | {"search_policy"}
-
-# Parameters the orchestrator fills in; the model never sees or sets them.
-ORCHESTRATOR_PARAMS: dict[str, frozenset[str]] = {"update_address": frozenset({IDEMPOTENCY_KEY_PARAM})}
+# search_policy is called by the knowledge agent itself (single-shot retrieval), so the order agent does
+# not see it. The single-agent architecture gives one agent every tool.
+SINGLE_AGENT_TOOLS = frozenset(TOOLS)
+ORDER_AGENT_TOOLS = SINGLE_AGENT_TOOLS - {"search_policy"}
 
 
 @dataclass(frozen=True)
@@ -41,6 +65,7 @@ class ToolResult:
     is_error: bool
     # Injection-guard pattern names that matched the raw result (empty if clean).
     injection_flags: tuple[str, ...] = field(default=())
+    crashed: bool = False  # the tool broke down, instead of refusing for a reason it gave
 
     def as_dict(self) -> dict[str, Any]:
         try:
@@ -49,13 +74,13 @@ class ToolResult:
             return {"data": self.content, "is_error": self.is_error}
 
 
-def _strip_params(schema: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
+def _without_key(schema: dict[str, Any]) -> dict[str, Any]:
+    """The input schema without the parameter the executor fills in."""
     schema = copy.deepcopy(schema)
     schema.pop("title", None)
-    for name in hidden:
-        schema.get("properties", {}).pop(name, None)
+    schema.get("properties", {}).pop(IDEMPOTENCY_KEY_PARAM, None)
     if "required" in schema:
-        schema["required"] = [r for r in schema["required"] if r not in hidden]
+        schema["required"] = [r for r in schema["required"] if r != IDEMPOTENCY_KEY_PARAM]
     return schema
 
 
@@ -81,11 +106,10 @@ class ToolGateway:
                 {
                     "name": tool.name,
                     "description": tool.description or "",
-                    "input_schema": _strip_params(
-                        tool.input_schema, ORCHESTRATOR_PARAMS.get(tool.name, frozenset())
-                    ),
+                    "input_schema": _without_key(tool.input_schema),
                 }
                 for tool in sorted(listed.tools, key=lambda t: t.name)  # stable order keeps prompt cache warm
+                if tool.name in TOOLS
             ]
         return self._model_tools
 
@@ -97,18 +121,27 @@ class ToolGateway:
         user_id: str,
         idempotency_key: str | None = None,
     ) -> ToolResult:
-        # Drop anything the model tried to pass for orchestrator-owned params (or a user id).
-        hidden = ORCHESTRATOR_PARAMS.get(name, frozenset())
-        args = {k: v for k, v in arguments.items() if k not in hidden and k != "user_id"}
-        if IDEMPOTENCY_KEY_PARAM in hidden:
+        """Run a tool. Raises TimeoutError for a change that took too long: it may have been made."""
+        spec = TOOLS.get(name)
+        if spec is None:
+            return ToolResult(f"There is no tool called {name}.", is_error=True)
+        # Drop anything the model tried to pass for the executor's parameter (or a user id).
+        args = {k: v for k, v in arguments.items() if k not in (IDEMPOTENCY_KEY_PARAM, "user_id")}
+        if spec.risk != "read":
             if not idempotency_key:
-                raise ValueError(f"{name} requires an idempotency key")
+                raise ValueError(f"{name} changes something and requires an idempotency key")
             args[IDEMPOTENCY_KEY_PARAM] = idempotency_key
 
         with get_tracer().span(f"tool:{name}", as_type="tool", input=args) as obs:
             started = time.monotonic()
-            async with Client(self._server) as client:
-                result = await client.call_tool(name, args, meta={USER_ID_META_KEY: user_id})
+            try:
+                async with asyncio.timeout(spec.timeout_seconds), Client(self._server) as client:
+                    result = await client.call_tool(name, args, meta={USER_ID_META_KEY: user_id})
+            except TimeoutError:
+                obs.update(level="ERROR", metadata={"timeout": True})
+                if spec.risk != "read":
+                    raise
+                return ToolResult(f"{name} took too long. Try again later.", is_error=True)
             text = "\n".join(getattr(block, "text", "") for block in result.content)
             flags: tuple[str, ...] = ()
             if self._guard and not result.is_error:
@@ -123,4 +156,10 @@ class ToolGateway:
                     "seconds": round(time.monotonic() - started, 3),
                 },
             )
-        return ToolResult(content=text, is_error=bool(result.is_error), injection_flags=flags)
+        return ToolResult(
+            content=text,
+            is_error=bool(result.is_error),
+            injection_flags=flags,
+            # MCP reports a refusal as "Error executing tool x: reason" and hides the reason of a crash.
+            crashed=bool(result.is_error) and text.strip() == f"Error executing tool {name}",
+        )

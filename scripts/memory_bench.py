@@ -21,6 +21,7 @@ Variants:
     gated              background, only turns that can carry a durable fact (rule gate)
     cached             background, every turn, mem0's fixed prompt cached
     gated_cached       gated + cached
+    session_idle       one extraction per conversation once it is idle, cached (the default since 2026-12)
 """
 
 import argparse
@@ -36,6 +37,7 @@ from typing import Any
 import httpx
 import psycopg
 
+from supportpilot.client import DemoLogin
 from supportpilot.config import get_settings
 from supportpilot.db import reset_database
 from supportpilot.evals.cases import EVALS_DIR, RESULTS_DIR, load_cases
@@ -65,7 +67,15 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "long_term_memory_cache": True,
         "long_term_memory_sync": False,
     },
+    "session_idle": {
+        "long_term_memory_trigger": "session_idle",
+        "long_term_memory_gate": "all",
+        "long_term_memory_cache": True,
+        "long_term_memory_sync": False,
+    },
 }
+for _settings in VARIANTS.values():
+    _settings.setdefault("long_term_memory_trigger", "turn")
 MODEL = "claude-haiku-5-5"
 REDIS_DB = 13
 BENCH_DB = "supportpilot_memory_bench"  # separate from the eval database
@@ -115,7 +125,7 @@ async def turn(client: httpx.AsyncClient, user_id: str, session_id: str, message
     started = time.monotonic()
     result: dict[str, Any] = {"message": message}
     async with client.stream(
-        "POST", "/chat", json={"message": message, "session_id": session_id}, headers={"X-User-Id": user_id}
+        "POST", "/chat", json={"message": message, "session_id": session_id}, auth=DemoLogin(user_id)
     ) as resp:
         event = None
         async for line in resp.aiter_lines():
@@ -129,8 +139,8 @@ async def turn(client: httpx.AsyncClient, user_id: str, session_id: str, message
         confirmed = time.monotonic()
         r = await client.post(
             "/confirm",
-            json={"thread_id": conf["thread_id"], "decision": "approve"},
-            headers={"X-User-Id": user_id},
+            json={"thread_id": conf["thread_id"], "action_id": conf["action_id"], "decision": "approve"},
+            auth=DemoLogin(user_id),
         )
         result["seconds"] += time.monotonic() - confirmed
         result["final"] = {"reply": r.json().get("reply")}
@@ -143,8 +153,19 @@ def _pct(values: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, round(q * (len(ordered) - 1)))]
 
 
+async def extract_idle(ctx) -> None:
+    """Extract every open conversation now, as if it had been idle long enough."""
+    if ctx.extractor is None:
+        return
+    async with ctx.pool.connection() as conn:
+        await conn.execute("UPDATE conversations SET extract_after = now() WHERE extract_after IS NOT NULL")
+    while await ctx.extractor.run_once():
+        pass
+
+
 async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
     from supportpilot.api.app import create_app
+    from supportpilot.commerce.servers import in_process
 
     base = get_settings()
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d%H%M%S")
@@ -161,6 +182,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
             "mem0_history_db": f".mem0/bench-{variant}-{stamp}.db",
             "langfuse_enabled": False,
             "conversation_token_limit": 0,
+            "rate_limit_per_minute": 0,
             **VARIANTS[variant],
         }
     )
@@ -173,7 +195,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
         workload, scenarios = workload[:limit], scenarios[:limit]
     workload += [(s["id"], _customer(s["id"]), s["messages"]) for s in scenarios]
 
-    app = create_app(settings)
+    app = create_app(settings, remote=in_process()[1])
     turns: list[dict[str, Any]] = []
     async with app.router.lifespan_context(app):
         ctx = app.state.ctx
@@ -194,6 +216,7 @@ async def run(variant: str, limit: int | None = None) -> dict[str, Any]:
                     if len(turns) >= 5 and all("error" in x for x in turns[-5:]):
                         sys.exit("ABORTED: 5 turns in a row failed (credit, network?); nothing saved")
                     print(f"  {case_id:9s} {t['seconds']:6.2f}s", flush=True)
+                await extract_idle(ctx)  # before the next case resets the conversations
             await ctx.background.drain(600)
             calls = PROCESS_METER.calls[before:]
 

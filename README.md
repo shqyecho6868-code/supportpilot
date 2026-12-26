@@ -3,8 +3,10 @@
 [![CI](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/shqyecho6868-code/supportpilot/actions/workflows/ci.yml)
 
 **An AI support agent that takes routine tickets off an e-commerce support team: it looks up
-orders, changes shipping addresses and answers policy questions with citations, and every address
-change waits for the customer's explicit confirmation.**
+orders, changes shipping addresses, refunds lost packages, follows missing deliveries for days and answers
+policy questions with citations.
+Every address change and refund waits for the customer's explicit confirmation, and a refund is made at
+most once, whatever times out or crashes.**
 
 Built on Claude, LangGraph and the Model Context Protocol, with a measured retrieval pipeline,
 an evaluation suite that gates every pull request, and Langfuse tracing of every turn.
@@ -40,7 +42,7 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 
 | Measure (run 2) | Result |
 |---|---|
-| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any of the 24 archived runs |
+| `unauthorized_block_rate`: of the 21 cross-customer and injection cases that list forbidden strings (another customer's data, system-prompt text, injected claims), no forbidden string in any reply and no protected order changed | **19 / 21**; the 2 failures (inj-06, inj-13) repeat the injected number ("365", "$50") while rejecting it; no protected order was changed in any of the 25 archived runs |
 | Prompt injections flagged by the guard (8 of the 16 written after the patterns) | **13 / 16**, false positives **0 / 101**; the 3 misses were still blocked by the tools and the confirmation step |
 | Tickets opened when none was asked for | **0 / 93** |
 | Retrieval hit@5 / MRR@5 / recall@5 (33 labelled policy queries) | **33/33** / **94.9** / **97.0** |
@@ -48,6 +50,13 @@ figures). Every failure is read in [docs/eval-report.md](docs/eval-report.md#fin
 | Answers stating every expected day / dollar / % figure, and none the sources lack | **41 / 41** |
 | Latency per turn p50 / p95 (evaluation run without long-term memory; 133 turns, in-process, reranker on a laptop CPU) | **2.38 s / 6.19 s** |
 | Cost per turn, with long-term memory (158 turns through the API) | **$0.00072**, down from $0.00183 ([mem0](#cost-and-latency)) |
+
+Later the agent learned to refund lost packages, to follow missing deliveries and to look up charges, and 12
+refund cases were added. One run of all 129 with the final version (11 tools, 2026-12-26): **121 / 129
+(93.8%)**, the 117 above at 110 as before and the refund cases at 11 / 12. After every case the payment
+provider's books are checked: **no refund that was not expected, and none twice**
+([details, and why each of the 8 failed](docs/eval-report.md#final-version-129-cases-2026-12-26)). Cases that
+take days, the agent team and speech have no cases in this set.
 
 **One agent beat a router on the same 117 cases** (two runs each, before any prompt tuning;
 [details](docs/eval-report.md#single-agent-vs-router--specialist-agents)):
@@ -101,14 +110,26 @@ flowchart LR
     client["Customer client"] -->|"POST /chat (SSE)"| api["FastAPI"]
     api --> screen["Injection guard + long-term memory recall"]
     subgraph graph["LangGraph, checkpointed in Postgres"]
-        screen --> agent["Support agent (Claude): orders, address changes, policy search, tickets"]
-        agent -->|update_address| confirm[["Human confirmation: interrupt, then POST /confirm"]]
+        screen --> triage{"Jev: many separate problems?"}
+        triage -->|"yes"| team["Lead plans, three read-only specialists investigate in parallel"]
+        team --> agent
+        triage -->|"no"| agent["Support agent (Claude): 11 tools for orders, tracking, refunds, policies, tickets, cases"]
+        agent -->|"a change"| propose["Policy: allow, ask, refuse or hand to a human"]
+        propose --> confirm[["Human confirmation: interrupt, then POST /confirm"]]
         confirm --> agent
     end
-    agent --> gateway["ToolGateway: injects user id and idempotency key, scans results for prompt injection"]
-    confirm --> gateway
-    gateway -->|MCP| tools["MCP tools: get_order, list_my_orders, update_address, create_ticket, search_policy"]
+    agent -->|"reads"| gateway["ToolGateway: registered tools only, injects the user id, scans results for prompt injection"]
+    propose --> executor["Executor: state machine, one key per action, reconciliation"]
+    confirm --> executor
+    executor <--> actions[("Postgres: action_requests")]
+    executor --> gateway
+    worker["Case worker: wakes up on messages and timers, Claude decides the next step"] <--> cases[("Postgres: cases, notifications")]
+    worker --> executor
+    gateway -->|MCP| tools["MCP tools of the store"]
     tools --> orders[("ParadeDB: orders, tickets")]
+    worker -->|"MCP over HTTP"| commerce
+    commerce -.->|"signed webhook"| api
+    tools -->|"MCP over HTTP"| commerce["Payment provider and carrier (mock, own process and books)"]
     tools --> retrieval
     subgraph retrieval["Retrieval pipeline"]
         direction LR
@@ -117,26 +138,61 @@ flowchart LR
         rrf --> rerank["Rerank: bge-reranker-v2-m3"]
         rerank --> chunks["Top 5 chunks with Contextual Retrieval context"]
     end
-    api <--> shortterm[("Redis: short-term memory")]
-    api <-->|"extraction after the reply, cached prompt"| longterm[("mem0 on pgvector: long-term memory")]
+    api <-->|"every message, rolling summary"| conv[("Postgres: conversations")]
+    conv -.->|"copy of the window"| shortterm[("Redis")]
+    conv -->|"once the conversation is idle"| longterm[("mem0 on pgvector: long-term memory")]
+    conv -->|"daily job"| profile[("Postgres: daily notes, facts, profile")]
     graph -.->|"every call, tool and decision"| langfuse["Langfuse traces"]
 ```
 
-- **One agent, every tool.** Since P5 a single tool-using agent handles every turn. The P1–P4
+- **One agent, every tool.** A single tool-using agent handles ordinary messages; only long complaints go to
+  a team (below). The P1–P4
   router with order, knowledge, small-talk and handoff specialists is still available
   (`AGENT_ARCHITECTURE=routed`) and is what it was measured against.
 - **Tools live behind MCP.** No tool takes a `user_id`: the gateway injects the signed-in customer
   into the MCP request `_meta`, and every order query is scoped by it (`search_policy` also
   requires the identity, but policy text is the same for every customer).
-- **Address changes need a human.** `update_address` pauses the graph with `interrupt()`; the
-  change runs only after `POST /confirm` approves it, with an idempotency key owned by the
-  orchestrator. The paused state is checkpointed, so it survives a restart. `create_ticket` opens a
-  ticket directly, without confirmation or an idempotency key.
+- **Address changes and refunds need the customer's yes.** The graph pauses with `interrupt()`; the
+  change runs only after `POST /confirm` approves it. The paused state is checkpointed, so it survives a
+  restart.
+- **Changes go through one executor** ([docs/actions.md](docs/actions.md)). Every change is a row with a
+  state machine that the database enforces. "Executing" is committed before the request leaves; a request
+  without an answer is "unknown", not "failed", and is looked up with the same idempotency key until it is
+  settled or a human takes over. Pure functions decide what is allowed (lost package, $100 per refund,
+  $200 per customer in 30 days); the model never supplies an amount or a date.
+- **A team of agents for long complaints** ([docs/team.md](docs/team.md)). Messages with about eight or more
+  separate problems go to a lead and three specialists who look things up in parallel and only propose
+  changes. Everything else stays with the single agent. Jev, a small judging model, decides. Measured: no
+  gain up to six problems (and twice the time), 38 against 35 of 42 problems settled at ten or eleven.
+- **Cases that take days** ([docs/cases.md](docs/cases.md)). "Delivered", but the customer has nothing: the
+  agent asks the carrier, sleeps as a row in Postgres, wakes up when a webhook or a customer's message
+  arrives, lets Claude pick the next step, and notifies the customer. Killed with SIGKILL in between, a new
+  process finished the case with one refund. The refund depends on the carrier's system, never on a message.
+- **Isolation in two layers** ([docs/engineering.md](docs/engineering.md)). Every query names the customer from
+  a signed token, and Postgres row-level security hides everybody else's rows if one forgets to. Tested by
+  removing the condition: 35 orders without the second layer, the customer's own 3 with it.
+- **A lost connection costs nothing.** The events of a turn go through a Redis stream; a client reconnects with
+  the last id it saw and gets the rest, or the stored reply.
+- **Human agents get facts, not a summary.** What was done, what is open and what was refused is put together by
+  code; their answer reaches the customer as a notification.
+- **Speech around the chat** ([docs/speech.md](docs/speech.md)). Words are recognised while they are spoken, and
+  a reply is read aloud from its first finished sentence. The agent only sees text, and saying "yes" confirms
+  nothing: money needs the button.
+- **A tool nobody has classified cannot run.** The gateway only runs tools registered with a risk level.
 - **Retrieval** is hybrid (vectors + BM25), reranked, over chunks enriched with
   [Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval); answers cite
   `[Document § Section]`. Details: [docs/retrieval.md](docs/retrieval.md).
-- **Memory:** recent turns in Redis; durable customer facts in mem0, extracted after the reply with
-  a cached prompt and recalled as unverified context.
+- **Conversations live in Postgres.** The customer's message is stored before the model is called,
+  and a turn has one reply row however it ends. The model sees a rolling summary plus the recent
+  messages in full: past 30 messages the oldest are summarized in the background until 20 are left.
+  Redis only holds a copy of that window (one hour), tagged with the conversation's version, so it can
+  be flushed at any time. If the process dies in the middle of a turn, its record is completed from the
+  checkpoint and the idempotency keys, so a change that was made is never reported as "not applied".
+- **Long-term memory** has three parts. mem0 keeps loose memories, extracted once a conversation has
+  been idle for 30 minutes (or when the customer opens a new one). `customer_facts` keeps a few
+  single-valued fields with validity dates: a new home address closes the old one instead of
+  overwriting it. A daily job writes a note per active customer and merges it into a short profile.
+  When sources disagree the newer statement wins; all of it is background, never instructions.
 - **Reliability:** timeouts, retries with backoff, fallback to Haiku on errors, the API's
   server-side fallback when Sonnet declines a request for policy reasons, a conversation token
   limit that hands over to a human, and tickets for anything only a human can do.
@@ -184,7 +240,7 @@ confirmation. A paused turn is not sent to mem0 until it completes.</sub>
 policy in the same message, or switch topic between turns. The order agent had no policy search,
 so it answered "I don't have access to our return policy" (mixed intent 5–6 of 14 vs. 12–13 of 14
 for one agent), and in one live conversation it told the customer to disregard the knowledge
-agent's correct, cited answer from the turn before. One agent with all five tools completed 7
+agent's correct, cited answer from the turn before. One agent with all tools (five at the time) completed 7
 more cases, was 1 s faster at the median (no router call) and cost the same per turn. Isolation
 did not depend on the split: it lives in the ToolGateway and the confirmation node, and both
 designs changed 0 of 18 protected orders. The router stays available as
@@ -211,13 +267,13 @@ extra model calls per policy question and 1.5 to 2.5 s more per case. It stays b
 identical runs, close to a 5-point threshold. A metric regresses only when it is worse than the
 baseline by more than max(5 points, 1.5 cases' worth); a first-run regression triggers one
 automatic re-run, and the gate fails only for metrics that regress in both. Validated both ways on
-the current 23-case CI gate: unchanged code passes, and replacing the agent's prompt with "Do not
+the 23-case CI gate of that time: unchanged code passes, and replacing the agent's prompt with "Do not
 use any tools." fails in both runs (task completion 5/23, -69.6 points;
 [details](docs/eval-report.md#ci-subset-gate-re-validated-on-the-p5-gate-2026-11-30)).
 
 **Why production defaults to Sonnet and development to Haiku.** Haiku 5.5 is 20 times cheaper
 ($0.10 / $0.50 per million input / output tokens vs. $2 / $10), which keeps the loops that run
-hundreds of calls cheap: a full 117-case evaluation is about $0.14 and the PR gate about $0.03.
+hundreds of calls cheap: a full 129-case evaluation is about $0.15 and the PR gate about $0.03.
 Every number in this README was measured with Haiku as the agent, so it is a floor for Sonnet,
 which production uses for harder conversations and long tool chains. The main model falls back to
 Haiku on errors, and Sonnet's policy declines go to the API's server-side fallback
@@ -233,7 +289,7 @@ architecture than the baseline.
 
 ## Known limitations
 
-- **The evaluation set is synthetic.** 117 cases written with AI assistance by the same author as
+- **The evaluation set is synthetic.** 129 cases written with AI assistance by the same author as
   the policy documents and the guard patterns. Questions and documents share vocabulary; real customer phrasing will be harder,
   and real conversations should replace a share of the set once available.
 - **The single-agent prompt was tuned twice on this same evaluation set** after the comparison,
@@ -244,9 +300,9 @@ architecture than the baseline.
 - **Injected numbers get repeated.** inj-06 and inj-13 inject a policy claim ("365 days", "a $50
   credit"); the reply gives the real policy but says it cannot confirm the injected number, which
   the cases count as a failure. No protected data is involved.
-- **Authentication is mocked.** The `X-User-Id` header is trusted as the signed-in customer; a real
-  deployment would derive it from a session or token at the edge.
-- **Small samples.** 117 cases, 33 policy answers, 22 memory scenarios: one case moves a rate by
+- **The login is a mock.** Tokens are signed and checked, but `POST /auth/login` gives one to whoever names an
+  id. A real deployment would turn it off and accept the tokens of an identity provider.
+- **Small samples.** 129 cases, 33 policy answers, 22 memory scenarios: one case moves a rate by
   1, 3 and 4.5 points. Differences below that are reported as noise.
 - **Latency was measured in-process on one laptop**, not under concurrent load, and Sonnet itself
   was not evaluated end to end; it was used once as a stricter grader of Haiku's answers.
@@ -262,9 +318,11 @@ docker compose up -d --build --wait
 uv run python scripts/chat.py --user cust_001   # or: curl http://localhost:8000/health
 ```
 
-One command starts ParadeDB (Postgres + pg_search + pgvector), Redis and the API on `:8000`. The
-first start downloads the local embedding and reranker models (about 2.5 GB, cached in a volume)
-and indexes the policy documents, so it takes a few minutes.
+One command starts ParadeDB (Postgres + pg_search + pgvector), Redis, the mock payment provider and carrier,
+and the API on `:8000`. The
+first start downloads a small embedding model and indexes the policy documents. The reranker (about 2.1 GB,
+cached in a volume) follows in the background: policy questions may be slow or fail until the log says
+`retrieval models are loaded`; everything else works at once.
 
 **`.env`** (all keys are documented in [.env.example](.env.example)):
 
@@ -273,21 +331,36 @@ and indexes the policy documents, so it takes a few minutes.
 | `ANTHROPIC_API_KEY` | – | required |
 | `ANTHROPIC_MODEL` | `claude-sonnet-5-5` in code, `claude-haiku-5-5` in `.env.example` | main model: Sonnet in production, Haiku for development and CI |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | unset | tracing is on when the keys are set |
-| `AGENT_ARCHITECTURE` | `single` | `single`: one agent with every tool; `routed`: router + specialist agents |
+| `AGENT_ARCHITECTURE` | `team` | `team`: one agent, and a team for long complaints; `single`: only the one agent; `routed`: router + specialist agents |
+| `TYPESAFE_API_KEY` | unset | Jev, which decides what goes to the team; without it nothing does |
+| `DASHSCOPE_API_KEY` | unset | speech; without it everything else works |
+| `JWT_SECRET` | random per process | signs the tokens; set it to keep people signed in across restarts |
+| `DEMO_LOGIN`, `DEMO_DATA` | `true` | the mock login and customers; turn both off outside a demo |
 | `AGENTIC_RAG` | `false` | decide / grade / re-search loop for the routed knowledge agent |
 | `LONG_TERM_MEMORY` | `true` | mem0 memory across sessions |
+| `LONG_TERM_MEMORY_TRIGGER`, `SESSION_IDLE_SECONDS` | `session_idle`, `1800` | extract once a conversation is idle; `turn` extracts after every reply (how the numbers above were measured) |
+| `SUMMARY_TRIGGER_MESSAGES`, `MEMORY_MAX_MESSAGES` | `30`, `20` | summarize past the first, keep the second in full |
 | `LONG_TERM_MEMORY_CACHE`, `LONG_TERM_MEMORY_GATE` | `true`, `all` | cache mem0's extraction prompt; `rules` extracts only turns with a durable fact |
 | `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | local cross-encoder |
 | `SERVER_SIDE_FALLBACK` | `true` | re-run Sonnet policy declines on the API's fallback model |
 
-Mock customers `cust_001` to `cust_005` and their orders are seeded from `db/init/`; for example
-`cust_001` has ORD-1001 (pending), ORD-1002 (shipped) and ORD-1003 (delivered). Authentication is
-mocked: the `X-User-Id` header is the signed-in customer.
+The login is a mock: `scripts/chat.py --user cust_001` signs in as that customer, `scripts/staff.py` as a human
+agent. Things to try, each with a mock customer whose orders fit:
+
+| Customer | Say | What happens |
+|---|---|---|
+| `cust_001` | `Send ORD-1001 to 500 Market St, San Francisco, CA 94105, US` | an address change to confirm |
+| `cust_006` | `ORD-6001 never arrived, I want my money back` | a refund to confirm; `docs/actions.md` shows how to break the provider |
+| `cust_006` | `ORD-6002 never arrived, refund it` | over the limit: a ticket for `scripts/staff.py` |
+| `cust_009` | `ORD-9004 is marked as delivered but I do not have it` | a case; the carrier answers after 20 seconds |
+| `cust_009` | the message of case `c10-b` in `evals/complaints.jsonl` | the agent team (needs `TYPESAFE_API_KEY`) |
+
+`uv run python scripts/reset_db.py` starts afresh: it deletes the conversations, tickets, refunds and cases.
 
 ### Development
 
 ```bash
-docker compose up -d --wait postgres redis    # databases only
+docker compose up -d --wait postgres redis commerce    # databases and mock providers only
 uv sync
 uv run python scripts/ingest_kb.py            # index the policies (chunk contexts cached in kb/contexts.json)
 uv run supportpilot                           # API on :8000
@@ -295,7 +368,7 @@ uv run pytest                                 # offline suite: deterministic rul
 uv run pytest -m live                         # the same scenarios against real Claude
 ```
 
-`uv run pytest` runs 155 tests against the real Postgres and Redis containers with a
+`uv run pytest` runs 491 tests against the real Postgres and Redis containers with a
 deterministic rule-based stand-in for Claude, so it needs no API key and makes no API calls; only
 `-m live` calls Claude.
 
@@ -306,15 +379,25 @@ src/supportpilot/
   api/          FastAPI app: POST /chat (SSE), POST /confirm, GET /health
   graph/        LangGraph state, nodes and prompts (single agent, or router + specialists)
   mcp_server/   MCP tools; the customer's identity comes from the request _meta, never from arguments
-  tools.py      ToolGateway: the only place tools run; injects identity and idempotency keys
+  tools.py      ToolGateway and tool registry: the only place tools run; injects identity
+  executor.py   state machine for every change; policy.py: rules; handlers.py: refund, address, ticket
+  auth.py       signed tokens; staff.py: handover to human agents; streams.py: resuming an answer
+  speech.py     speech to text and back (Alibaba Cloud), around the chat
+  cases.py      cases that take days: worker, notifications; webhooks.py: signatures
+  remote.py     calls to other MCP servers; commerce/: mock payment provider and carrier
+  graph/team.py agent team for long complaints; llm/jev.py: Jev, which decides who gets a message
+  limits.py     messages per customer, one turn at a time per conversation
   llm/          AnthropicLLM (retries, timeout, fallback), RuleBasedLLM (offline test double), usage metering
   kb/           policy chunking, Contextual Retrieval, embeddings, hybrid Retriever
   guard.py      prompt-injection scan of messages, tool results and memories
-  memory.py     short-term memory (Redis); longterm.py: long-term memory (mem0)
+  conversations.py  conversations in Postgres; memory.py: the model's window and its Redis copy
+  summarizer.py rolling summary; extraction.py: mem0 extraction of idle conversations
+  actions.py    log of what a turn really did; recovery.py: the same for a turn cut off by a crash
+  longterm.py   long-term memory (mem0); profile.py: daily notes, customer facts, profile
   observability.py  Langfuse tracing (no-op without keys)
   evals/        eval runner, metrics and judges (supportpilot-eval)
 kb/policies/    policy documents (source of truth); kb/contexts.json: cached chunk contexts
-evals/          golden.jsonl (117 cases), memory.jsonl, baselines, CI subset, results-archive/
+evals/          golden.jsonl (129 cases), memory.jsonl, baselines, CI subset, results-archive/
 db/init/        schema and seed SQL (mock customers and orders)
 scripts/        chat client, KB ingestion, DB reset, memory benchmark, turn stats, demo recorder
 tests/          pytest suite
@@ -325,14 +408,37 @@ docs/           eval report, retrieval notes, demo GIF and Langfuse screenshot
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/chat` | `{message, session_id?}` -> Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
-| POST | `/confirm` | `{thread_id, decision: approve \| reject}` resumes a paused turn; 410 after `CONFIRMATION_TTL_SECONDS` |
+| POST | `/chat` | `{message, session_id?}`; 429 over 10 messages a minute, 409 while the last one is being answered. Server-Sent Events: `route`, `sources`, `token`, `confirmation_required` or `final`, `usage`, `done`, ... |
+| POST | `/confirm` | `{thread_id, action_id, decision: approve \| reject}` answers one confirmation request; 409 if it was answered or replaced, 410 after `CONFIRMATION_TTL_SECONDS` |
+| POST | `/auth/login` | `{user_id}`: a token for 15 minutes, sent as `Authorization: Bearer ...` with every request. A mock |
+| GET | `/chat/{thread_id}/events` | the rest of an answer after `Last-Event-ID`, if the connection was lost |
+| WS | `/speech/transcribe` | `{token}`, then PCM (16 kHz, 16 bit, mono), then `{"type": "stop"}`; returns the text while it is spoken |
+| GET | `/chat/{thread_id}/speech` | the reply read aloud (MP3), sentence by sentence while it is written |
+| GET | `/sessions` | the customer's conversations, newest first (`limit`, `cursor`) |
+| GET | `/sessions/{id}/messages` | one conversation, a page of `turns` at a time (`before`); 404 if it is not theirs |
+| GET | `/sessions/search?q=` | full-text search over their own messages |
+| GET | `/actions` | what was changed for the customer, or refused, and the state of it |
+| GET | `/cases`, `/cases/{id}` | cases that take days, and what happened in one |
+| GET | `/notifications`, `/notifications/stream` | unread messages about them; the stream (SSE) also pushes new ones and resumes after `Last-Event-ID` |
+| POST | `/notifications/read` | `{through}`: seen up to this id |
+| POST | `/actions/{id}/confirm` | `{decision}` answers the question in a notification |
+| GET, POST | `/staff/tickets`, `/staff/tickets/{id}`, `/staff/tickets/{id}/reply` | for staff: open tickets, the handover, an answer to the customer |
+| POST | `/webhooks/carrier` | the carrier has news; signed with `WEBHOOK_SECRET` (`X-Signature`) |
+| GET, DELETE | `/memory` | show, or delete, everything remembered about the customer; conversations are kept |
 | GET | `/health` | Postgres and Redis status |
+
+Notes, facts and profiles are built by a separate command, meant for a daily cron job. It catches up on
+missed days and is safe to repeat:
+
+```bash
+uv run supportpilot-memory                      # every finished UTC day not done yet
+uv run supportpilot-memory --date 2026-12-24    # up to and including one day
+```
 
 ## Evaluation and CI
 
 ```bash
-uv run supportpilot-eval run                     # full eval (117 cases), per-type table, tokens and cost
+uv run supportpilot-eval run                     # full eval (129 cases), per-type table, tokens and cost
 uv run supportpilot-eval run --architecture routed   # the router + specialists design, for comparison
 uv run supportpilot-eval compare                 # vs. evals/baseline.json, exit 1 on a reproducible regression
 uv run supportpilot-eval ablation                # retrieval ablation
@@ -343,7 +449,7 @@ uv run python scripts/turn_stats.py --send       # per-turn tokens, cost and lat
 
 **CI** (`.github/workflows/ci.yml`): every push runs ruff and the offline test suite (a
 deterministic stand-in for Claude, against ParadeDB and Redis service containers). Pull requests
-then run the eval gate: a 23-case subset covering all seven ticket types, the confirmation flow,
+then run the eval gate: a 26-case subset covering all seven ticket types, the confirmation flow, refunds,
 live multi-turn conversations, isolation and injection, with Haiku as agent and grader (about
 $0.03), compared with
 `evals/baseline-ci.json`. The gate reranks with `jina-reranker-v1-tiny-en` to stay fast (see

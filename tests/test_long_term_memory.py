@@ -1,4 +1,7 @@
-"""Long-term (cross-session) memory: recall into the prompt, remember after the turn, per-user scope."""
+"""Long-term (cross-session) memory: recall into the prompt, per-turn extraction, per-user scope.
+
+Extraction after the conversation goes idle (the default trigger) is in tests/test_extraction.py.
+"""
 
 from typing import Any
 
@@ -19,6 +22,19 @@ class FakeLongTermMemory:
 
     async def remember(self, user_id, messages, metadata) -> None:
         self.remembered.append((user_id, messages, metadata))
+
+    async def has_batch(self, user_id, batch_id) -> bool:
+        return any(u == user_id and m.get("batch_id") == batch_id for u, _, m in self.remembered)
+
+    async def list_all(self, user_id) -> list[dict[str, Any]]:
+        return [{"text": n, "created_at": None} for n in self.notes.get(user_id, [])]
+
+    async def forget(self, user_id, batch_id=None) -> None:
+        if batch_id is None:
+            self.notes.pop(user_id, None)
+        self.remembered = [
+            r for r in self.remembered if r[0] != user_id or batch_id not in (None, r[2].get("batch_id"))
+        ]
 
 
 class SpyLLM(RuleBasedLLM):
@@ -43,7 +59,7 @@ async def test_memories_from_earlier_sessions_reach_the_agent(make_client):
 
 async def test_turn_is_remembered_in_the_background_under_the_signed_in_user(make_client):
     memory = FakeLongTermMemory({})
-    client, app = await make_client(long_term=memory)
+    client, app = await make_client(long_term=memory, long_term_memory_trigger="turn")
     turn = await chat(client, BOB, "What is the status of ORD-2001?", session_id="s-bob")
     await app.state.ctx.background.drain()
     [(user_id, messages, metadata)] = memory.remembered
@@ -56,7 +72,7 @@ async def test_turn_is_remembered_in_the_background_under_the_signed_in_user(mak
 
 async def test_paused_turn_is_not_remembered_until_it_completes(make_client):
     memory = FakeLongTermMemory({})
-    client, app = await make_client(long_term=memory)
+    client, app = await make_client(long_term=memory, long_term_memory_trigger="turn")
     await chat(client, ALICE, "Change the address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US")
     await app.state.ctx.background.drain()
     assert memory.remembered == []
@@ -93,7 +109,9 @@ def test_rule_gate_keeps_turns_with_durable_facts_and_skips_lookups():
 
 async def test_gated_turns_skip_extraction(make_client):
     memory = FakeLongTermMemory({})
-    client, app = await make_client(long_term=memory, long_term_memory_gate="rules")
+    client, app = await make_client(
+        long_term=memory, long_term_memory_trigger="turn", long_term_memory_gate="rules"
+    )
     await chat(client, BOB, "What is the status of ORD-2001?", session_id="s1")
     await chat(client, BOB, "I'm a Plus member, by the way. Thanks!", session_id="s1")
     await app.state.ctx.background.drain()
@@ -102,6 +120,8 @@ async def test_gated_turns_skip_extraction(make_client):
 
 async def test_sync_extraction_finishes_before_the_reply(make_client):
     memory = FakeLongTermMemory({})
-    client, _ = await make_client(long_term=memory, long_term_memory_sync=True)
+    client, _ = await make_client(
+        long_term=memory, long_term_memory_trigger="turn", long_term_memory_sync=True
+    )
     await chat(client, BOB, "What is the status of ORD-2001?", session_id="s1")
     assert len(memory.remembered) == 1  # no drain needed

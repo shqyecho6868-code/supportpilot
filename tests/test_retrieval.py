@@ -72,3 +72,26 @@ def test_only_citations_of_retrieved_passages_count():
     hits = [{"source": "Returns Policy § Electronics"}]
     reply = "15 days [Returns Policy § Electronics]. Also [Made Up § Thing] and [not a citation]."
     assert cited_sources(reply, hits) == ["Returns Policy § Electronics"]
+
+
+def test_model_is_loaded_once_however_many_ask(monkeypatch):
+    """A question that comes while the model is still being loaded waits for it."""
+    import threading
+    import time
+
+    from supportpilot.kb import models
+
+    loads = []
+
+    def slow_load(name):
+        loads.append(name)
+        time.sleep(0.2)
+        return name
+
+    monkeypatch.setattr(models, "_load_reranker", models.lru_cache(slow_load))
+    threads = [threading.Thread(target=models._reranker, args=("m",)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert loads == ["m"]

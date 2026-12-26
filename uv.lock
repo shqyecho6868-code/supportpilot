@@ -3703,6 +3703,7 @@ dependencies = [
     { name = "anthropic" },
     { name = "fastapi" },
     { name = "fastembed" },
+    { name = "httpx" },
     { name = "langfuse" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-postgres" },
@@ -3710,9 +3711,11 @@ dependencies = [
     { name = "mem0ai" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic-settings" },
+    { name = "pyjwt" },
     { name = "redis" },
     { name = "sse-starlette" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -3731,6 +3734,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=2.14.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "fastembed", specifier = ">=0.9.1" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "langfuse", specifier = ">=5.2.0" },
     { name = "langgraph", specifier = ">=1.2.24" },
     { name = "langgraph-checkpoint-postgres", specifier = ">=3.2.1" },
@@ -3738,9 +3742,11 @@ requires-dist = [
     { name = "mem0ai", specifier = ">=2.2.1" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.3.9" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
+    { name = "pyjwt", specifier = ">=2.10" },
     { name = "redis", specifier = ">=8.2.0" },
     { name = "sse-starlette", specifier = ">=3.7.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.38.0" },
+    { name = "websockets", specifier = ">=15" },
 ]
 
 [package.metadata.requires-dev]

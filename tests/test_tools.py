@@ -7,7 +7,8 @@ import pytest
 from mcp import Client
 
 from supportpilot.mcp_server import build_mcp_server
-from tests.conftest import ALICE, BOB, fetch_order
+from supportpilot.tools import TOOLS, ToolGateway
+from tests.conftest import ALICE, BOB, fetch_order, query
 
 NEW_ADDRESS = {
     "street": "1 Infinite Loop",
@@ -28,7 +29,7 @@ def data(result):
 
 async def test_model_facing_schemas_never_expose_user_id_or_idempotency_key(gateway):
     tools = {t["name"]: t for t in await gateway.model_tools()}
-    assert set(tools) == {"get_order", "list_my_orders", "update_address", "create_ticket", "search_policy"}
+    assert set(tools) == set(TOOLS)
     for tool in tools.values():
         props = tool["input_schema"].get("properties", {})
         assert "user_id" not in props
@@ -205,6 +206,7 @@ async def test_create_ticket(gateway, pool):
             "create_ticket",
             {"subject": "Damaged item", "description": "The mug arrived cracked.", "order_id": "ORD-1002"},
             user_id=ALICE,
+            idempotency_key="t1",
         )
     )
     assert ticket["ticket_id"].startswith("TCK-") and ticket["status"] == "open"
@@ -215,6 +217,84 @@ async def test_create_ticket(gateway, pool):
 
 async def test_create_ticket_rejects_another_users_order(gateway):
     result = await gateway.call(
-        "create_ticket", {"subject": "x", "description": "y", "order_id": "ORD-2001"}, user_id=ALICE
+        "create_ticket",
+        {"subject": "x", "description": "y", "order_id": "ORD-2001"},
+        user_id=ALICE,
+        idempotency_key="t1",
     )
     assert result.is_error and "not found on your account" in result.content
+
+
+async def _tickets():
+    return await query("SELECT id, order_id, description, priority FROM tickets ORDER BY id")
+
+
+async def test_one_open_ticket_per_order(gateway):
+    """Asking again adds to the open ticket; nothing the customer said is lost."""
+
+    async def ticket(key, description, **more):
+        args = {"subject": "Lost", "description": description, **more}
+        return data(await gateway.call("create_ticket", args, user_id=ALICE, idempotency_key=key))
+
+    first = await ticket("k1", "It is lost.", order_id="ORD-1002")
+    assert (await ticket("k1", "It is lost.", order_id="ORD-1002"))["ticket_id"] == first["ticket_id"]
+    again = await ticket("k2", "Still lost!", order_id="ord-1002", priority="high")
+    assert again["ticket_id"] == first["ticket_id"] and "already open" in again["note"]
+    other = await ticket("k3", "Different order.", order_id="ORD-1003")
+    general = await ticket("k4", "Please call me.")
+    assert len({first["ticket_id"], other["ticket_id"], general["ticket_id"]}) == 3
+    assert (await ticket("k5", "Please call me now."))["ticket_id"] == general["ticket_id"]
+    row = next(t for t in await _tickets() if t["id"] == first["ticket_id"])
+    assert row["description"].count("It is lost.") == 1 and "Still lost!" in row["description"]
+    assert row["priority"] == "high"
+
+    await query("UPDATE tickets SET status = 'closed'")
+    assert (await ticket("k6", "Lost again.", order_id="ORD-1002"))["ticket_id"] != first["ticket_id"]
+
+
+async def test_simultaneous_requests_open_one_ticket(gateway):
+    args = {"subject": "Lost", "description": "x", "order_id": "ORD-1002"}
+    await asyncio.gather(
+        *(gateway.call("create_ticket", args, user_id=ALICE, idempotency_key=f"k{i}") for i in range(6))
+    )
+    assert len(await _tickets()) == 1
+
+
+# --- the registry ------------------------------------------------------------------
+
+
+async def test_every_tool_is_classified_described_and_annotated(pool):
+    """A new tool must be registered on purpose, and say to any MCP client what it does."""
+    async with Client(build_mcp_server(pool)) as client:
+        listed = {t.name: t for t in (await client.list_tools()).tools}
+    assert set(listed) == set(TOOLS)
+    for name, tool in listed.items():
+        changes = TOOLS[name].risk != "read"
+        assert tool.annotations.read_only_hint is not changes, name
+        assert bool(tool.annotations.destructive_hint) is (TOOLS[name].risk == "confirm"), name
+        assert len(tool.description or "") > 40, name
+        properties = tool.input_schema["properties"]
+        assert all(p.get("description") for p in properties.values()), name
+        assert ("idempotency_key" in properties) is changes, name
+
+
+async def test_unregistered_tool_is_refused_and_hidden(pool):
+    server = build_mcp_server(pool)
+
+    @server.tool()
+    async def delete_everything() -> str:
+        """A tool that somebody added without classifying it."""
+        raise AssertionError("must not run")
+
+    gateway = ToolGateway(server)
+    assert "delete_everything" not in {t["name"] for t in await gateway.model_tools()}
+    result = await gateway.call("delete_everything", {}, user_id=ALICE, idempotency_key="k")
+    assert result.is_error and "no tool called" in result.content
+
+
+async def test_refund_tool_refuses_anything_not_approved(gateway, commerce):
+    result = await gateway.call(
+        "refund_order", {"order_id": "ORD-1003"}, user_id=ALICE, idempotency_key="made-up"
+    )
+    assert result.is_error and "not approved" in result.content
+    assert commerce.ledger.refunds() == [] and "create_refund" not in commerce.calls

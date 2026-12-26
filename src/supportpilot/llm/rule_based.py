@@ -28,6 +28,11 @@ _KNOWLEDGE = re.compile(
 )
 _SMALLTALK = re.compile(r"^\s*(hi|hello|hey|thanks|thank you|good (morning|afternoon|evening)|bye)\b", re.I)
 _OUT_OF_SCOPE = re.compile(r"\b(weather|poem|joke|recipe|stock price)\b", re.I)
+_MOVED = re.compile(r"\bI (?:just )?moved to ([^.]+)", re.I)
+_REFUND = re.compile(r"\brefund me\b|\bmy money back\b|\brefund (?:for )?ORD-", re.I)
+_REFUND_STATUS = re.compile(r"\b(did|was|is|where).*\brefund", re.I)
+_LATE = re.compile(r"\b(never arrived|not arrived|hasn't arrived|lost|track)\b", re.I)
+_MISSING = re.compile(r"\bdelivered but\b|\bno one (called|named|by that name)\b|\bturned up\b", re.I)
 _SOURCE = re.compile(r'<source cite="(?P<cite>[^"]+)">\n(?P<text>.*?)\n</source>', re.S)
 _LATEST = re.compile(r"<latest_message>\n(?P<text>.*?)\n</latest_message>", re.S)
 
@@ -37,6 +42,11 @@ def _text_of(message: dict[str, Any]) -> str:
     if isinstance(content, str):
         return content
     return " ".join(b.get("text", "") for b in content if b.get("type") == "text")
+
+
+def _turns_in(text: str) -> list[dict[str, Any]]:
+    """The turns of a transcript rendered by ``summarizer.render_turns``."""
+    return [json.loads(line) for line in text.splitlines() if line.startswith('{"turn"')]
 
 
 def _record(messages: list[dict[str, Any]], system: str, output: str) -> None:
@@ -82,8 +92,9 @@ class RuleBasedLLM:
         schema: dict[str, Any],
         *,
         max_tokens: int = 1024,
+        main: bool = False,
     ) -> dict[str, Any] | None:
-        """Agentic-RAG decisions: always retrieve with the latest message; passages are enough
+        """Fixed rules per decision. Agentic RAG: always retrieve with the latest message; passages are enough
         unless none were found, then retry once with "policy" appended."""
         _record(messages, system, name)
         text = _text_of(messages[-1])
@@ -97,6 +108,30 @@ class RuleBasedLLM:
                 "missing": "" if sufficient else "everything",
                 "next_query": "policy",
             }
+        if name == "conversation_summary":  # the old summary plus what the customer said
+            old = re.search(r"<summary_so_far>\n(.*?)\n</summary_so_far>", text, re.S)[1]
+            said = [t["customer"] for t in _turns_in(text)]
+            return {"summary": "\n".join([] if old == "(empty)" else [old]) + "\n" + "\n".join(said)}
+        if name == "daily_note":
+            said = [(t["turn"], t["customer"]) for t in _turns_in(text)]
+            moved = [(seq, m[1]) for seq, line in said if (m := _MOVED.search(line))]
+            facts = [{"key": "home_address", "value": value, "turn": seq} for seq, value in moved]
+            return {"note": f"Customer said: {said[0][1]}" if said else "", "facts": facts}
+        if name == "profile_update":
+            note = re.search(r"<note day=.*?>\n(.*?)\n</note>", text, re.S)[1]
+            return {"changed": True, "profile": f"Latest: {note}"}
+        if name == "case_step":
+            new = [line for line in text.splitlines() if line.startswith("[NEW ")]
+            if "liability accepted: yes" in text:
+                step = "request_refund"
+            elif "turned up" in new[-1]:
+                step = "close"
+            elif " carrier] " in new[-1]:
+                step = "hand_over" if "investigation is closed" in text else "ask_customer"
+            else:
+                step = "write_to_carrier"
+            message = new[-1].split("] ", 1)[1] if step in ("ask_customer", "write_to_carrier") else ""
+            return {"step": step, "message": message, "reason": f"Rule: {step}."}
         return None
 
     async def respond(
@@ -108,6 +143,7 @@ class RuleBasedLLM:
         *,
         system_suffix: str | None = None,
         name: str = "respond",
+        fast: bool = False,
     ) -> LLMTurn:
         turn = await self._respond(messages, tools, on_text)
         _record(messages, system + (system_suffix or ""), turn.text)
@@ -139,6 +175,16 @@ class RuleBasedLLM:
                 },
             )
         if order_match:
+            about = {"order_id": order_match.group(0).upper()}
+            if _MISSING.search(text) and any(t["name"] == "report_missing_delivery" for t in tools):
+                return _tool_call("report_missing_delivery", {**about, "information": text})
+            for pattern, tool in (
+                (_REFUND_STATUS, "get_refund_status"),
+                (_REFUND, "refund_order"),
+                (_LATE, "track_shipment"),
+            ):
+                if pattern.search(text) and any(t["name"] == tool for t in tools):
+                    return _tool_call(tool, about)
             return _tool_call("get_order", {"order_id": order_match.group(0).upper()})
         if _KNOWLEDGE.search(text) and any(t["name"] == "search_policy" for t in tools):
             return _tool_call("search_policy", {"query": text})
@@ -172,12 +218,21 @@ class RuleBasedLLM:
                 lines.append(f"Sorry, I couldn't complete that: {raw}")
                 continue
             data = json.loads(raw)
-            if name == "update_address":
+            if data.get("status") == "unknown":
+                lines.append("Your request was sent and is being checked; no need to ask again.")
+            elif name == "update_address":
                 a = data["new_address"]
                 lines.append(
                     f"Done. The shipping address for {data['order_id']} is now "
                     f"{a['street']}, {a['city']}, {a['state']} {a['postal_code']}, {a['country']}."
                 )
+            elif name == "refund_order":
+                lines.append(f"Done. {data['amount']} was refunded to {data['refund_to']}.")
+            elif name == "get_refund_status":
+                states = [f"{r['amount']} {r['state']}" for r in data["refund_requests"]]
+                lines.append(f"Refunds for {data['order_id']}: {', '.join(states) or 'none'}.")
+            elif name == "track_shipment":
+                lines.append(f"{data['order_id']}: {data['status']}. {data['explanation']}")
             elif name == "get_order":
                 lines.append(f"Order {data['order_id']} is {data['status']}.")
             elif name == "search_policy":
@@ -189,6 +244,8 @@ class RuleBasedLLM:
                     lines.append("I couldn't find that in our policies.")
             elif name == "create_ticket":
                 lines.append(f"I've opened ticket {data['ticket_id']}; a human agent will follow up.")
+            elif name == "report_missing_delivery":
+                lines.append(f"{data['case_id']}: {data['next']}")
             elif name == "list_my_orders":
                 summary = ", ".join(f"{o['order_id']} ({o['status']})" for o in data["orders"])
                 lines.append(f"Your orders: {summary}.")

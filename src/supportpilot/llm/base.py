@@ -8,6 +8,10 @@ INTENTS: tuple[Intent, ...] = ("order", "knowledge", "handoff", "smalltalk", "ou
 TextCallback = Callable[[str], None]
 
 
+def discard(_text: str) -> None:
+    """The ``on_text`` of a call whose text nobody watches: it may be repeated after a break in the middle."""
+
+
 @dataclass
 class LLMTurn:
     """One assistant response, with content blocks in Messages API *param* form."""
@@ -36,8 +40,10 @@ class LLMClient(Protocol):
         *,
         system_suffix: str | None = None,
         name: str = "respond",
+        fast: bool = False,
     ) -> LLMTurn:
-        """One assistant turn. ``system_suffix`` is per-turn context appended after the cached prompt."""
+        """One assistant turn. ``system_suffix`` is per-turn context appended after the cached prompt;
+        ``fast`` uses the small model (specialists that only look things up)."""
         ...
 
     async def structured(
@@ -48,8 +54,10 @@ class LLMClient(Protocol):
         schema: dict[str, Any],
         *,
         max_tokens: int = 1024,
+        main: bool = False,
     ) -> dict[str, Any] | None:
-        """A small JSON decision (fast model). None if the model refused or broke the schema."""
+        """A small JSON decision, by the fast model unless ``main``. None if the model refused or broke
+        the schema."""
         ...
 
     async def rewrite_query(self, system: str, messages: list[dict[str, Any]]) -> str:

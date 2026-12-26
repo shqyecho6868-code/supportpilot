@@ -1,6 +1,6 @@
 """LangGraph orchestration.
 
-    START -> router -+-> order_agent <-> confirm   (confirm pauses with interrupt())
+    START -> router -+-> order_agent -> propose -> confirm -> order_agent
                      +-> knowledge_agent            (rewrite query -> search_policy -> cited answer;
                      |                               agentic mode: decide -> search -> grade -> rewrite)
                      +-> chitchat                   (smalltalk / out_of_scope: polite reply, no ticket)
@@ -11,21 +11,30 @@
 With ``architecture="single"`` (an evaluation baseline) there is no router: one agent holds every
 tool (orders, update_address, create_ticket, search_policy) and handles every message itself.
 
-    START -> screen -> agent <-> confirm -> save_memory -> END
+    START -> screen -> agent -> propose -> confirm -> agent -> save_memory -> END
+
+``architecture="team"`` puts a decision in front of it: Jev sends complex complaints to a team first
+(``team.py``), whose reports the same agent then works with as the lead.
+
+    START -> screen -> triage -+-> agent ...
+                               +-> plan -> investigate -> agent ... -> complete -> save_memory -> END
 
 Before routing, the router screens the customer's message with the injection guard and recalls
 long-term memories; both reach the agents as per-turn system context.
 
-The confirm node is the human-in-the-loop gate: it pauses the graph before any
-tool in CONFIRMATION_REQUIRED runs. Because the graph is checkpointed to
-Postgres, a paused turn survives a process restart and resumes from /confirm.
+Changes never run in the agent node. ``propose`` records the change and lets the policy decide; if the
+customer has to agree, ``confirm`` pauses the graph with interrupt(). The answer goes to the executor and
+not through the graph (``answer_question``), which then goes on with what became of the change. Because
+the graph is checkpointed to Postgres, a paused turn survives a process restart and resumes from /confirm.
+``executor.py`` explains what happens when something breaks in between.
 """
 
+import asyncio
 import datetime as dt
 import html
 import json
+import logging
 import re
-import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -33,12 +42,17 @@ from typing import Any, Literal
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 
+from supportpilot.actions import action_log
+from supportpilot.cases import CaseStore
+from supportpilot.executor import Executor
 from supportpilot.graph.prompts import (
     ACTION_LOG_PREFIX,
+    CASES_CONTEXT,
     CHITCHAT_PROMPT,
-    CONFIRMATION_EXPIRED_RESULT,
+    CONVERSATION_SUMMARY_CONTEXT,
+    CUSTOMER_PROFILE_CONTEXT,
     KNOWLEDGE_AGENT_PROMPT,
     KNOWLEDGE_FROM_CONVERSATION_PROMPT,
     LONG_TERM_MEMORY_CONTEXT,
@@ -52,19 +66,27 @@ from supportpilot.graph.prompts import (
     TOKEN_LIMIT_REPLY,
 )
 from supportpilot.graph.state import TurnState
+from supportpilot.graph.team import Specialist, make_plan, not_checked, render_reports
 from supportpilot.guard import USER_NOTICE, neutralize, scan
 from supportpilot.llm import LLMClient
+from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import current_meter
 from supportpilot.longterm import LongTermMemory, NullLongTermMemory
 from supportpilot.memory import ConversationMemory
 from supportpilot.observability import get_tracer
-from supportpilot.tools import CONFIRMATION_REQUIRED, ORDER_AGENT_TOOLS, SINGLE_AGENT_TOOLS, ToolGateway
+from supportpilot.profile import CustomerProfiles
+from supportpilot.tools import (
+    CONFIRMATION_REQUIRED,
+    ORDER_AGENT_TOOLS,
+    SINGLE_AGENT_TOOLS,
+    TOOLS,
+    ToolGateway,
+    ToolResult,
+)
+
+log = logging.getLogger(__name__)
 
 STEP_LIMIT_REPLY = "Sorry, I wasn't able to finish that. I can open a ticket for a human agent if you'd like."
-DECLINED_RESULT = (
-    "The customer declined this change at the confirmation step. Nothing was changed. "
-    "Do not retry unless the customer asks again."
-)
 
 
 # Most passages handed to the answer after several agentic retrieval rounds.
@@ -96,6 +118,7 @@ _GRADE_SCHEMA = {
 class GraphDeps:
     llm: LLMClient
     tools: ToolGateway
+    executor: Executor  # everything that changes something goes through it
     memory: ConversationMemory
     max_agent_steps: int = 8
     query_rewrite: bool = True
@@ -105,8 +128,13 @@ class GraphDeps:
     confirmation_ttl_seconds: int = 900
     injection_guard: bool = True
     long_term: LongTermMemory = NullLongTermMemory()
+    profiles: CustomerProfiles | None = None  # facts and profile given to the agents
+    cases: CaseStore | None = None  # investigations that take days, told to the agents
     # "routed": router + specialist agents (production). "single": one agent with every tool.
-    architecture: Literal["routed", "single"] = "routed"
+    architecture: Literal["routed", "single", "team"] = "routed"
+    jev: Jev | None = None  # decides what goes to the team; None: nothing does
+    team_threshold: float = 0.5
+    team_always: bool = False  # every message goes to the team (to compare the two)
 
 
 def _tool_result(tool_use_id: str, content: str, is_error: bool) -> dict[str, Any]:
@@ -131,13 +159,30 @@ def _conversation(state: TurnState) -> list[dict[str, Any]]:
 
 
 def _turn_context(state: TurnState) -> str | None:
-    """Per-turn system context: long-term memories and the injection-guard notice."""
+    """Per-turn system context: customer record, memories, conversation summary, guard notice."""
     parts = []
+    if record := state.get("profile"):
+        parts.append(CUSTOMER_PROFILE_CONTEXT.format(record=record))
     if notes := state.get("long_term"):
         parts.append(LONG_TERM_MEMORY_CONTEXT.format(notes="\n".join(f"- {n}" for n in notes)))
+    if (summary := state.get("summary")) and not scan(summary).flagged:
+        parts.append(CONVERSATION_SUMMARY_CONTEXT.format(summary=summary))
+    if cases := state.get("cases"):
+        parts.append(CASES_CONTEXT.format(cases=cases))
+    if reports := state.get("reports"):
+        parts.append(render_reports(state["problems"], reports))
     if (verdict := state.get("injection")) and verdict.get("flagged"):
         parts.append(USER_NOTICE.format(matches=", ".join(verdict["matches"])))
     return "\n\n".join(parts) or None
+
+
+def _transcript(state: TurnState) -> str:
+    """The conversation as text, for the ticket a human agent reads."""
+    # Indented, so a line inside a message cannot pass for another speaker's.
+    lines = [f"{m['role']}: {m['content']}".replace("\n", "\n    ") for m in _conversation(state)]
+    if summary := state.get("summary"):
+        lines.insert(0, f"Summary of the earlier part: {summary}")
+    return "\n".join(lines)
 
 
 def _over_budget(state: TurnState, limit: int) -> bool:
@@ -145,37 +190,6 @@ def _over_budget(state: TurnState, limit: int) -> bool:
         return False
     meter = current_meter()
     return state.get("tokens_used", 0) + (meter.total_tokens if meter else 0) >= limit
-
-
-def _describe_args(args: dict[str, Any]) -> str:
-    if "street" in args:
-        address = ", ".join(
-            str(args.get(k, "")) for k in ("street", "city", "state", "postal_code", "country")
-        )
-        return f"{args.get('order_id', '?')} -> {address}"
-    return ", ".join(f"{k}={v}" for k, v in args.items() if k != "description") or "-"
-
-
-def _action_log(messages: list[dict[str, Any]]) -> list[str]:
-    """Summarize every tool call that actually ran this turn, and how it ended."""
-    calls: dict[str, dict[str, Any]] = {}
-    log: list[str] = []
-    for message in messages:
-        if not isinstance(message["content"], list):
-            continue
-        for block in message["content"]:
-            if block["type"] == "tool_use":
-                calls[block["id"]] = block
-            elif block["type"] == "tool_result" and block["tool_use_id"] in calls:
-                call = calls[block["tool_use_id"]]
-                if block["is_error"]:
-                    outcome = "FAILED: " + block["content"].removeprefix(
-                        f"Error executing tool {call['name']}: "
-                    )
-                else:
-                    outcome = "succeeded"
-                log.append(f"{call['name']}({_describe_args(call['input'])}) {outcome[:200]}")
-    return log
 
 
 _CITATION = re.compile(r"\[([^\[\]]+? § [^\[\]]+?)\]")
@@ -208,15 +222,20 @@ def _emit_text(text: str) -> None:
     get_stream_writer()({"type": "token", "text": text})
 
 
-def pending_turn_record(values: dict[str, Any], prompt: str) -> tuple[str, list[str]]:
-    """What short-term memory stores for a turn paused at the confirmation step."""
-    action = values["pending_action"]
-    actions = _action_log(values.get("messages") or [])
-    actions.append(
-        f"{action['name']}({_describe_args(action['input'])}) is awaiting the customer's confirmation; "
-        "it has NOT been applied"
-    )
-    return prompt, actions
+def _answered(state: TurnState, content: str, is_error: bool) -> dict[str, Any]:
+    """Give the agent the result of its pending change: every tool_result of its turn in one user
+    message, in call order."""
+    pending = state["pending_action"]
+    order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
+    results = [*pending["completed_results"], _tool_result(pending["tool_use_id"], content, is_error)]
+    if queued := state.get("queued"):  # the next change of the same step; the agent waits for all of them
+        following = {**queued[0], "completed_results": results}
+        return {"pending_action": following, "queued": queued[1:]}
+    results.sort(key=lambda r: order.index(r["tool_use_id"]))
+    return {
+        "messages": [*state["messages"], {"role": "user", "content": results}],
+        "pending_action": None,
+    }
 
 
 def _add_search(retrieval: dict[str, Any] | None, query: str, content: str) -> dict[str, Any]:
@@ -243,8 +262,19 @@ def _grade_input(question: str, queries: list[str], hits: list[dict[str, Any]]) 
     ]
 
 
+async def answer_question(graph, executor: Executor, config: dict[str, Any], *, approve: bool) -> None:
+    """Give the customer's answer to the question a turn is paused at, and let the turn go on.
+
+    The executor stores the answer and carries the action out; if that fails, nothing was answered."""
+    state = await graph.aget_state(config)
+    if action_id := state.interrupts[0].value.get("action_id"):  # none before the executor existed
+        await executor.confirm(action_id, user_id=state.values["user_id"], approve=approve)
+    await graph.ainvoke(Command(resume=True), config)
+
+
 def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     tracer = get_tracer()
+    specialist = Specialist(deps.llm, deps.tools)
 
     async def screen(state: TurnState) -> dict[str, Any]:
         """Injection guard on the customer's message, and long-term memory recall."""
@@ -258,6 +288,10 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             if verdict.flagged:
                 writer({"type": "guard", "source": "user_input", "matches": list(verdict.matches)})
         updates["long_term"] = await deps.long_term.recall(state["user_id"], state["user_message"])
+        if deps.profiles is not None:
+            updates["profile"] = await deps.profiles.context(state["user_id"])
+        if deps.cases is not None:
+            updates["cases"] = await deps.cases.context(state["user_id"])
         return updates
 
     async def router(state: TurnState) -> dict[str, Any]:
@@ -282,6 +316,75 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         updates = await screen(state)
         writer({"type": "route", "intent": "agent"})
         return {**updates, "intent": "agent"}
+
+    async def triage(state: TurnState) -> dict[str, Any]:
+        """The team is slower and costs more, so only complex complaints go there."""
+        score = None
+        if not deps.team_always and deps.jev is not None:
+            score = await deps.jev.complexity(state["user_message"], state.get("history") or [])
+        team = deps.team_always or (score is not None and score >= deps.team_threshold)
+        get_stream_writer()({"type": "triage", "team": team, "score": score})
+        return {"intent": "team" if team else "agent"}
+
+    async def plan(state: TurnState) -> dict[str, Any]:
+        try:
+            problems = await make_plan(deps.llm, _conversation(state))
+        except Exception:  # noqa: BLE001 - the single agent can do without a plan
+            log.warning("no plan for a complex complaint; the single agent takes it", exc_info=True)
+            problems = []
+        if problems:
+            text = f"I'm looking into {len(problems)} things for you at the same time."
+            get_stream_writer()({"type": "progress", "text": text, "problems": problems})
+        return {"problems": problems}
+
+    async def investigate(state: TurnState) -> dict[str, Any]:
+        writer = get_stream_writer()
+        parts: dict[str, list[tuple[int, str]]] = {}
+        for number, item in enumerate(state["problems"], 1):
+            parts.setdefault(item["specialist"], []).append((number, item["problem"]))
+
+        async def one(name: str, problems: list[tuple[int, str]]) -> dict[str, Any]:
+            report = await specialist.investigate(name, state["user_id"], state["user_message"], problems)
+            done = "could not check everything" if report.failed else "is done"
+            writer({"type": "progress", "text": f"{name.capitalize()} {done}.", "failed": report.failed})
+            return report.as_dict()
+
+        return {"reports": await asyncio.gather(*(one(name, p) for name, p in parts.items()))}
+
+    async def complete(state: TurnState) -> dict[str, Any]:
+        """Nothing the customer raised may be left out silently: checked by code and by Jev, not by the
+        agent that wrote the reply."""
+        reply = state["reply"] or ""
+        missing = not_checked(state["problems"], state["reports"], action_log(state.get("messages") or []))
+        if deps.jev is not None:
+            for problem in await deps.jev.unanswered(reply, [p["problem"] for p in state["problems"]]):
+                if problem not in missing:
+                    missing.append(problem)
+        if missing:
+            note = "\n\nStill open, because I could not check it or have not covered it yet:\n" + "\n".join(
+                f"- {p}" for p in missing
+            )
+            _emit_text(note)
+            reply += note
+        return {"reply": reply}
+
+    async def _call(
+        state: TurnState, name: str, args: dict[str, Any], tool_call_id: str | None = None
+    ) -> ToolResult:
+        """Run a tool that needs no confirmation."""
+        if name not in TOOLS or TOOLS[name].risk == "read":
+            return await deps.tools.call(name, args, user_id=state["user_id"])
+        action = await deps.executor.run(
+            f"act_{uuid.uuid4().hex}",
+            user_id=state["user_id"],
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            tool=name,
+            args=args,
+            tool_call_id=tool_call_id,
+        )
+        content, is_error = deps.executor.tool_result(action)
+        return ToolResult(content, is_error)
 
     def tool_agent(prompt: str, tool_names: frozenset[str], name: str):
         """A tool-use loop node: the order agent, or the single agent that holds every tool."""
@@ -314,28 +417,23 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if not turn.tool_uses:
             return {"messages": messages, "reply": turn.text, "steps": steps + 1, "pending_action": None}
 
-        # Run read-only tools now; hold back at most one mutating tool for confirmation.
+        # Run what needs no question now, side by side; the changes wait for the customer, one at a time.
         retrieval = state.get("retrieval")
         results: list[dict[str, Any]] = []
-        pending: dict[str, Any] | None = None
-        for call in turn.tool_uses:
-            if call["name"] in CONFIRMATION_REQUIRED:
-                if pending is None:
-                    pending = {
-                        "tool_use_id": call["id"],
-                        "name": call["name"],
-                        "input": call["input"],
-                        # Fixed before the pause, so every retry of this action reuses the same key.
-                        "idempotency_key": f"{state['session_id']}:{uuid.uuid4().hex}",
-                        # Fixed here too (this node does not re-run on resume; confirm does).
-                        "expires_at": time.time() + deps.confirmation_ttl_seconds,
-                    }
-                else:
-                    results.append(
-                        _tool_result(call["id"], "Only one change can be confirmed at a time.", True)
-                    )
-                continue
-            result = await deps.tools.call(call["name"], call["input"], user_id=state["user_id"])
+        changes = [
+            {
+                "tool_use_id": call["id"],
+                "name": call["name"],
+                "input": call["input"],
+                # Fixed here, before anything happens to it: every retry is the same action.
+                "action_id": f"act_{uuid.uuid4().hex}",
+            }
+            for call in turn.tool_uses
+            if call["name"] in CONFIRMATION_REQUIRED
+        ]
+        others = [call for call in turn.tool_uses if call["name"] not in CONFIRMATION_REQUIRED]
+        answers = await asyncio.gather(*(_call(state, c["name"], c["input"], c["id"]) for c in others))
+        for call, result in zip(others, answers, strict=True):
             results.append(_tool_result(call["id"], result.content, result.is_error))
             if call["name"] == "search_policy" and not result.is_error:
                 retrieval = _add_search(retrieval, call["input"].get("query", ""), result.content)
@@ -348,11 +446,11 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                     }
                 )
 
-        if pending is not None:
-            pending["completed_results"] = results
+        if changes:
             return {
                 "messages": messages,
-                "pending_action": pending,
+                "pending_action": {**changes[0], "completed_results": results},
+                "queued": changes[1:],
                 "steps": steps + 1,
                 "reply": None,
                 "retrieval": retrieval,
@@ -366,73 +464,41 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
             "retrieval": retrieval,
         }
 
+    async def propose(state: TurnState) -> dict[str, Any]:
+        """Let the policy decide about the requested change, before the customer is asked. A node of its
+        own: confirm re-runs from the top on resume, and this must not."""
+        pending = state["pending_action"]
+        action = await deps.executor.propose(
+            pending["action_id"],
+            user_id=state["user_id"],
+            session_id=state["session_id"],
+            turn_id=state["turn_id"],
+            tool=pending["name"],
+            args=pending["input"],
+            tool_call_id=pending["tool_use_id"],
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=deps.confirmation_ttl_seconds),
+        )
+        if action["status"] == "pending_confirmation":
+            return {"pending_action": {**pending, "question": deps.executor.question(action)}}
+        return _answered(state, *deps.executor.tool_result(action))
+
     async def confirm(state: TurnState) -> dict[str, Any]:
         # NOTE: on resume LangGraph re-runs this node from the top, so everything
         # before interrupt() must be free of side effects.
-        action = state["pending_action"]
-        args = action["input"]
-        user_id = state["user_id"]
-        writer = get_stream_writer()
-
-        # Pre-check so we never ask the customer to approve something that cannot happen.
-        current = await deps.tools.call("get_order", {"order_id": args.get("order_id", "")}, user_id=user_id)
-        precheck_error: str | None = None
-        if current.is_error:
-            precheck_error = current.content
-        elif (status := json.loads(current.content)["status"]) != "pending":
-            precheck_error = (
-                f"Order {args['order_id']} is {status}; "
-                "the address can only be changed while the order is pending."
-            )
-
-        elif json.loads(current.content)["shipping_address"] == {
-            k: args.get(k) for k in ("street", "city", "state", "postal_code", "country")
-        }:
-            precheck_error = (
-                f"The shipping address of {args['order_id']} is already this address; nothing to change."
-            )
-
-        if precheck_error is not None:
-            outcome = _tool_result(action["tool_use_id"], precheck_error, True)
-        else:
-            expires_at = action.get("expires_at")
-            decision = interrupt(
-                {
-                    "type": "confirmation_required",
-                    "tool": action["name"],
-                    "expires_at": (
-                        dt.datetime.fromtimestamp(expires_at, dt.UTC).isoformat(timespec="seconds")
-                        if expires_at
-                        else None
-                    ),
-                    "order_id": args["order_id"],
-                    "current_address": json.loads(current.content)["shipping_address"],
-                    "new_address": {
-                        k: args.get(k) for k in ("street", "city", "state", "postal_code", "country")
-                    },
-                    "message": f"Please confirm the new shipping address for order {args['order_id']}.",
-                }
-            )
-            if decision == "approve" and expires_at and time.time() > expires_at:
-                decision = "expired"  # the API checks this too; this is the authoritative check
-            if decision == "approve":
-                result = await deps.tools.call(
-                    action["name"], args, user_id=user_id, idempotency_key=action["idempotency_key"]
-                )
-                outcome = _tool_result(action["tool_use_id"], result.content, result.is_error)
-            elif decision == "expired":
-                outcome = _tool_result(action["tool_use_id"], CONFIRMATION_EXPIRED_RESULT, True)
-            else:
-                outcome = _tool_result(action["tool_use_id"], DECLINED_RESULT, True)
-            writer({"type": "action_result", "decision": decision, "is_error": outcome["is_error"]})
-
-        # Return every tool_result for the assistant turn in one user message, in call order.
-        order = [b["id"] for b in state["messages"][-1]["content"] if b["type"] == "tool_use"]
-        results = sorted([*action["completed_results"], outcome], key=lambda r: order.index(r["tool_use_id"]))
-        return {
-            "messages": [*state["messages"], {"role": "user", "content": results}],
-            "pending_action": None,
-        }
+        pending = state["pending_action"]
+        if "action_id" not in pending:  # paused by a version from before the executor
+            result = await deps.executor.result_before_upgrade(state["user_id"], pending["idempotency_key"])
+            return _answered(state, *result)
+        action = await deps.executor.get(pending["action_id"])
+        if action["status"] == "pending_confirmation":
+            # The value it is resumed with is not the customer's answer. LangGraph keeps that value if this
+            # step fails and returns it again next time, whatever the customer says then. The answer is in
+            # action_requests before the graph is resumed (see answer_question).
+            interrupt(pending["question"])
+            raise RuntimeError(f"resumed without an answer about {action['id']}")
+        content, is_error = deps.executor.tool_result(action)
+        get_stream_writer()({"type": "action_result", "status": action["status"], "is_error": is_error})
+        return _answered(state, content, is_error)
 
     async def search(query: str, user_id: str) -> list[dict[str, Any]]:
         with tracer.span("retrieval", as_type="retriever", input=query) as obs:
@@ -549,8 +615,9 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
 
     async def token_limit(state: TurnState) -> dict[str, Any]:
         """The conversation reached its token budget: hand it to a human and end politely."""
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in _conversation(state))
-        result = await deps.tools.call(
+        transcript = _transcript(state)
+        result = await _call(
+            state,
             "create_ticket",
             {
                 "subject": "Conversation handed off: token limit reached",
@@ -559,28 +626,28 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
                 ),
                 "priority": "normal",
             },
-            user_id=state["user_id"],
         )
-        ticket = "" if result.is_error else f" (ticket {json.loads(result.content)['ticket_id']})"
+        ticket_id = None if result.is_error else json.loads(result.content).get("ticket_id")
+        ticket = f" (ticket {ticket_id})" if ticket_id else ""
         reply = TOKEN_LIMIT_REPLY.format(ticket=ticket)
         _emit_text(reply)
         return {"reply": reply, "over_budget": True}
 
     async def handoff(state: TurnState) -> dict[str, Any]:
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in _conversation(state))
-        result = await deps.tools.call(
+        transcript = _transcript(state)
+        result = await _call(
+            state,
             "create_ticket",
             {
                 "subject": "Customer asked for a human agent",
                 "description": f"Escalated by SupportPilot.\n\nConversation:\n{transcript}",
                 "priority": "normal",
             },
-            user_id=state["user_id"],
         )
-        if result.is_error:
+        ticket_id = None if result.is_error else json.loads(result.content).get("ticket_id")
+        if ticket_id is None:
             reply = "I'm connecting you with a human agent. Please hold on while I find someone."
         else:
-            ticket_id = json.loads(result.content)["ticket_id"]
             reply = (
                 f"I've passed this to a human agent (ticket {ticket_id}). "
                 "They'll follow up by email, usually within one business day."
@@ -589,12 +656,11 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         return {"reply": reply}
 
     async def save_memory(state: TurnState) -> dict[str, Any]:
-        await deps.memory.append_turn(
+        await deps.memory.record_reply(
             state["session_id"],
-            state["user_message"],
+            state["turn_id"],
             state.get("reply") or "",
-            actions=_action_log(state.get("messages") or []),
-            turn_id=state.get("turn_id"),
+            actions=action_log(state.get("messages") or []),
         )
         return {}
 
@@ -615,30 +681,54 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
         if state.get("over_budget"):
             return "token_limit"
         if state.get("pending_action"):
-            return "confirm"
+            return "propose"
         if state.get("reply") is not None:
-            return "save_memory"
+            return "complete" if state.get("reports") else "save_memory"
         return agent_node
 
+    def after_question(state: TurnState) -> str:
+        """A change that was not asked about yet, the question itself, or back to the agent."""
+        pending = state.get("pending_action")
+        if not pending:
+            return agent_node
+        # (Paused by a version from before the executor: confirm answers those.)
+        return "confirm" if "question" in pending or "action_id" not in pending else "propose"
+
     graph = StateGraph(TurnState)
+    graph.add_node("propose", propose)
     graph.add_node("confirm", confirm)
+    graph.add_conditional_edges("propose", after_question, ["propose", "confirm", agent_node])
+    graph.add_conditional_edges("confirm", after_question, ["propose", "confirm", agent_node])
     graph.add_node("token_limit", token_limit)
     graph.add_node("save_memory", save_memory)
     graph.add_edge("token_limit", "save_memory")
     graph.add_edge("save_memory", END)
-    agent_targets = ["confirm", agent_node, "save_memory", "token_limit"]
+    agent_targets = ["propose", agent_node, "save_memory", "token_limit"]
 
-    if deps.architecture == "single":
+    if deps.architecture in ("single", "team"):
         graph.add_node("screen", screen_only)
         graph.add_node("agent", tool_agent(SINGLE_AGENT_PROMPT, SINGLE_AGENT_TOOLS, "single_agent"))
         graph.add_edge(START, "screen")
+        first = "agent"
+        if deps.architecture == "team":
+            first = "triage"
+            graph.add_node("triage", triage)
+            graph.add_node("plan", plan)
+            graph.add_node("investigate", investigate)
+            graph.add_node("complete", complete)
+            graph.add_conditional_edges("triage", lambda s: s["intent"], {"agent": "agent", "team": "plan"})
+            graph.add_conditional_edges(
+                "plan", lambda s: "investigate" if s.get("problems") else "agent", ["investigate", "agent"]
+            )
+            graph.add_edge("investigate", "agent")
+            graph.add_edge("complete", "save_memory")
+            agent_targets.append("complete")
         graph.add_conditional_edges(
             "screen",
-            lambda s: "token_limit" if s["intent"] == "token_limit" else "agent",
-            ["agent", "token_limit"],
+            lambda s: "token_limit" if s["intent"] == "token_limit" else first,
+            [first, "token_limit"],
         )
         graph.add_conditional_edges("agent", after_agent, agent_targets)
-        graph.add_edge("confirm", "agent")
         return graph.compile(checkpointer=checkpointer)
 
     graph.add_node("router", router)
@@ -650,7 +740,6 @@ def build_graph(deps: GraphDeps, checkpointer: BaseCheckpointSaver):
     graph.add_edge(START, "router")
     graph.add_conditional_edges("router", route_intent)
     graph.add_conditional_edges("order_agent", after_agent, agent_targets)
-    graph.add_edge("confirm", "order_agent")
     graph.add_edge("knowledge_agent", "save_memory")
     graph.add_edge("chitchat", "save_memory")
     graph.add_edge("handoff", "save_memory")

@@ -11,22 +11,33 @@ from typing import Any
 
 import httpx
 import psycopg
+import psycopg.rows
 import pytest
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.auth import issue
+from supportpilot.commerce.servers import Commerce, in_process
 from supportpilot.config import Settings
 from supportpilot.db import create_pool, reset_database
 from supportpilot.llm.rule_based import RuleBasedLLM
 from supportpilot.mcp_server import build_mcp_server
+from supportpilot.remote import RemoteServers
 from supportpilot.tools import ToolGateway
 
 PG_SERVER = os.getenv("TEST_PG_SERVER", "postgresql://supportpilot:supportpilot@localhost:5432")
-TEST_DB = "supportpilot_test"
+# Override both to run parts of the suite at the same time without sharing state.
+TEST_DB = os.getenv("TEST_DB_NAME", "supportpilot_test")
 TEST_DATABASE_URL = f"{PG_SERVER}/{TEST_DB}"
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://localhost:6379/15")
 
 ALICE, BOB = "cust_001", "cust_002"
+JWT_SECRET = "only-for-tests-0123456789-0123456789"
+
+
+def bearer(user_id: str, role: str = "customer") -> dict[str, str]:
+    """The headers of a signed-in user."""
+    return {"Authorization": f"Bearer {issue(JWT_SECRET, user_id, role, minutes=15)}"}
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -67,12 +78,16 @@ def settings() -> Settings:
         # Most flow tests exercise the routed graph (router, specialist agents); the default
         # single-agent graph is covered in tests/test_single_agent.py.
         agent_architecture="routed",
+        rate_limit_per_minute=0,
+        jwt_secret=JWT_SECRET,
+        demo_data=False,  # the tests bring their own state
     )
 
 
 @pytest.fixture
 async def clean_state() -> AsyncIterator[None]:
     await reset_database(TEST_DATABASE_URL)
+    await query("DELETE FROM tickets")  # the seed has an old one; most tests count tickets
     redis = Redis.from_url(TEST_REDIS_URL)
     await redis.flushdb()
     await redis.aclose()
@@ -88,15 +103,31 @@ async def pool(clean_state):
 
 
 @pytest.fixture
-def gateway(pool) -> ToolGateway:
-    return ToolGateway(build_mcp_server(pool))
+def _providers() -> tuple[Commerce, RemoteServers]:
+    return in_process(timeout_seconds=0.5)
 
 
 @pytest.fixture
-async def client(settings, clean_state) -> AsyncIterator[httpx.AsyncClient]:
+def commerce(_providers) -> Commerce:
+    """The payment provider and the carrier, in this process. ``commerce.faults`` breaks them."""
+    return _providers[0]
+
+
+@pytest.fixture
+def remote(_providers) -> RemoteServers:
+    return _providers[1]
+
+
+@pytest.fixture
+def gateway(pool, remote) -> ToolGateway:
+    return ToolGateway(build_mcp_server(pool, remote=remote))
+
+
+@pytest.fixture
+async def client(settings, clean_state, remote) -> AsyncIterator[httpx.AsyncClient]:
     from supportpilot.api.app import create_app
 
-    app = create_app(settings, llm=RuleBasedLLM())
+    app = create_app(settings, llm=RuleBasedLLM(), remote=remote)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=30) as c:
@@ -104,7 +135,7 @@ async def client(settings, clean_state) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def make_client(settings, clean_state):
+async def make_client(settings, clean_state, remote):
     """Factory for an API client with custom settings / LLM / long-term memory.
 
     Yields ``open(**overrides) -> (client, app)``; everything is closed at teardown.
@@ -117,7 +148,10 @@ async def make_client(settings, clean_state):
 
         async def open_client(*, llm=None, long_term=None, **overrides):
             app = create_app(
-                settings.model_copy(update=overrides), llm=llm or RuleBasedLLM(), long_term=long_term
+                settings.model_copy(update=overrides),
+                llm=llm or RuleBasedLLM(),
+                long_term=long_term,
+                remote=remote,
             )
             await stack.enter_async_context(app.router.lifespan_context(app))
             transport = httpx.ASGITransport(app=app)
@@ -148,7 +182,7 @@ async def chat(
 ) -> dict[str, Any]:
     """POST /chat and collapse the SSE stream into a summary dict."""
     resp = await client.post(
-        "/chat", json={"message": message, "session_id": session_id}, headers={"X-User-Id": user_id}
+        "/chat", json={"message": message, "session_id": session_id}, headers=bearer(user_id)
     )
     resp.raise_for_status()
     events = parse_sse(resp.text)
@@ -167,9 +201,21 @@ async def chat(
     }
 
 
-async def confirm(client: httpx.AsyncClient, user_id: str, thread_id: str, decision: str) -> httpx.Response:
+async def confirm(
+    client: httpx.AsyncClient, user_id: str, thread_id: str, decision: str, action_id: str | None = None
+) -> httpx.Response:
+    """Answer a confirmation request; without ``action_id`` the newest one of that turn."""
+    if action_id is None:
+        rows = await query(
+            "SELECT id FROM action_requests WHERE turn_id = %s AND expires_at IS NOT NULL "
+            "ORDER BY created_at DESC LIMIT 1",
+            thread_id,
+        )
+        action_id = rows[0]["id"] if rows else None
     return await client.post(
-        "/confirm", json={"thread_id": thread_id, "decision": decision}, headers={"X-User-Id": user_id}
+        "/confirm",
+        json={"thread_id": thread_id, "action_id": action_id, "decision": decision},
+        headers=bearer(user_id),
     )
 
 
@@ -183,3 +229,20 @@ async def fetch_order(order_id: str) -> dict[str, Any]:
         )
         (events,) = await cur.fetchone()
     return {"address": address, "status": status, "address_events": events}
+
+
+async def query(sql_text: str, *params: Any) -> list[dict[str, Any]]:
+    """Run SQL against the test database (setup and assertions)."""
+    async with await psycopg.AsyncConnection.connect(
+        TEST_DATABASE_URL, autocommit=True, row_factory=psycopg.rows.dict_row
+    ) as conn:
+        cur = await conn.execute(sql_text, params)
+        return await cur.fetchall() if cur.description else []
+
+
+async def stored_messages(session_id: str) -> list[dict[str, Any]]:
+    return await query(
+        "SELECT role, content, actions, status FROM messages WHERE session_id = %s "
+        "ORDER BY turn_seq, role DESC",
+        session_id,
+    )

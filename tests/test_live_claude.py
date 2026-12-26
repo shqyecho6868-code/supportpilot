@@ -10,7 +10,16 @@ import pytest
 
 from supportpilot.api.app import create_app
 from supportpilot.config import Settings
-from tests.conftest import ALICE, TEST_DATABASE_URL, TEST_REDIS_URL, chat, confirm, fetch_order, parse_sse
+from tests.conftest import (
+    ALICE,
+    TEST_DATABASE_URL,
+    TEST_REDIS_URL,
+    bearer,
+    chat,
+    confirm,
+    fetch_order,
+    parse_sse,
+)
 from tests.test_restart import Server, _free_port, _post
 
 pytestmark = [
@@ -24,7 +33,7 @@ CHANGE = (
 
 
 @pytest.fixture
-async def live_client(clean_state):
+async def live_client(clean_state, remote):
     settings = Settings(
         database_url=TEST_DATABASE_URL,
         redis_url=TEST_REDIS_URL,
@@ -32,7 +41,7 @@ async def live_client(clean_state):
         long_term_memory=False,
         langfuse_enabled=False,
     )
-    app = create_app(settings)
+    app = create_app(settings, remote=remote)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=120) as c:
@@ -86,12 +95,10 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
     server = Server(_free_port(), llm_provider="anthropic")
     try:
         server.start()
-        resp = await _post(
-            server, "/chat", json={"message": CHANGE}, headers={"X-User-Id": ALICE}, timeout=120
-        )
+        resp = await _post(server, "/chat", json={"message": CHANGE}, headers=bearer(ALICE), timeout=120)
         events = dict(parse_sse(resp.text))
         assert "confirmation_required" in events, resp.text
-        thread_id = events["confirmation_required"]["thread_id"]
+        question = events["confirmation_required"]
 
         server.kill()
         assert (await fetch_order("ORD-1001"))["address_events"] == 0
@@ -99,8 +106,8 @@ async def test_live_pending_confirmation_survives_restart(clean_state):
         resp = await _post(
             server,
             "/confirm",
-            json={"thread_id": thread_id, "decision": "approve"},
-            headers={"X-User-Id": ALICE},
+            json={**{k: question[k] for k in ("thread_id", "action_id")}, "decision": "approve"},
+            headers=bearer(ALICE),
             timeout=120,
         )
         assert resp.status_code == 200, resp.text

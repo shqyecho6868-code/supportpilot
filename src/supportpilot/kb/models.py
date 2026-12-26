@@ -5,26 +5,55 @@ into the fastembed cache, later calls are offline.
 """
 
 import asyncio
+import logging
 import threading
 from functools import lru_cache
 
-_lock = threading.Lock()
+log = logging.getLogger(__name__)
+
+# Held around the cache, not inside it: whoever comes while a model is being loaded waits for that one instead
+# of loading a second. One lock each, so that a long download of the reranker does not stop embeddings.
+_embedder_lock, _reranker_lock = threading.Lock(), threading.Lock()
+
+
+def _embedder(name: str):
+    with _embedder_lock:
+        return _load_embedder(name)
 
 
 @lru_cache(maxsize=4)
-def _embedder(name: str):
+def _load_embedder(name: str):
     from fastembed import TextEmbedding
 
-    with _lock:
-        return TextEmbedding(name)
+    return TextEmbedding(name)
+
+
+def _reranker(name: str):
+    with _reranker_lock:
+        return _load_reranker(name)
 
 
 @lru_cache(maxsize=4)
-def _reranker(name: str):
+def _load_reranker(name: str):
     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-    with _lock:
-        return TextCrossEncoder(name)
+    return TextCrossEncoder(name)
+
+
+def preload(embedding_model: str, reranker_model: str | None) -> None:
+    """Load the models in the background, so that the first policy question does not have to wait for a
+    download of 2 GB. A daemon thread: stopping the server does not wait for it."""
+
+    def load() -> None:
+        try:
+            _embedder(embedding_model)
+            if reranker_model:
+                _reranker(reranker_model)
+            log.info("retrieval models are loaded")
+        except Exception:  # noqa: BLE001 - the first question tries again
+            log.warning("retrieval models could not be loaded yet", exc_info=True)
+
+    threading.Thread(target=load, name="preload-models", daemon=True).start()
 
 
 def embed_passages(model: str, texts: list[str]) -> list[list[float]]:

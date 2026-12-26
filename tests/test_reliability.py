@@ -1,6 +1,5 @@
 """Retries, timeouts, model fallback, the conversation token limit and confirmation expiry."""
 
-import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -11,8 +10,9 @@ import pytest
 from langgraph.types import Command
 
 from supportpilot.llm.anthropic_llm import AnthropicLLM
+from supportpilot.llm.base import discard
 from supportpilot.llm.usage import CallUsage, UsageMeter, metered
-from tests.conftest import ALICE, TEST_DATABASE_URL, chat, confirm, fetch_order
+from tests.conftest import ALICE, TEST_DATABASE_URL, chat, confirm, fetch_order, stored_messages
 
 CHANGE_1001 = "Please change the shipping address of ORD-1001 to 500 Market St, San Francisco, CA 94105, US"
 
@@ -150,6 +150,38 @@ async def test_stream_does_not_fall_back_after_text_was_sent():
     assert seen == ["hello from claude-sonnet-5-5"]
 
 
+@pytest.mark.parametrize("failing", ["main model", "fallback model"])
+async def test_stream_is_not_retried_after_text_was_sent(failing):
+    """Regression: the retry sent the beginning of the reply a second time."""
+    broken = MidStreamError(_status_error(anthropic.InternalServerError, 500))
+    script = {"claude-sonnet-5-5": [broken]}
+    if failing == "fallback model":
+        script = {
+            "claude-sonnet-5-5": [_status_error(anthropic.NotFoundError, 404)],
+            "claude-haiku-5-5": [broken],
+        }
+    llm, fake = _llm(script, max_retries=3)
+    seen: list[str] = []
+    with pytest.raises(anthropic.InternalServerError):
+        await llm.respond("system", [{"role": "user", "content": "hi"}], [], seen.append)
+    assert len(seen) == 1 and fake.calls == list(script)
+
+
+async def test_stream_that_breaks_before_any_text_is_retried():
+    llm, fake = _llm({"claude-sonnet-5-5": [_status_error(anthropic.InternalServerError, 500)]})
+    seen: list[str] = []
+    await llm.respond("system", [{"role": "user", "content": "hi"}], [], seen.append)
+    assert seen == ["hello from claude-sonnet-5-5"] and len(fake.calls) == 2
+
+
+async def test_stream_nobody_watches_is_retried_after_a_break():
+    llm, fake = _llm(
+        {"claude-sonnet-5-5": [MidStreamError(_status_error(anthropic.InternalServerError, 500))]}
+    )
+    turn = await llm.respond("system", [{"role": "user", "content": "hi"}], [], discard)
+    assert turn.text == "hello from claude-sonnet-5-5" and len(fake.calls) == 2
+
+
 async def test_fast_model_has_no_fallback_to_itself():
     errors = [_status_error(anthropic.InternalServerError, 500) for _ in range(2)]
     llm, fake = _llm({"claude-haiku-5-5": errors}, max_retries=1)
@@ -235,27 +267,34 @@ async def test_expired_confirmation_returns_410_and_changes_nothing(make_client)
 
 
 async def test_expired_turn_is_recorded_in_memory(make_client):
-    from redis.asyncio import Redis
-
-    from tests.conftest import TEST_REDIS_URL
-
     client, _ = await make_client(confirmation_ttl_seconds=0)
     turn = await chat(client, ALICE, CHANGE_1001, session_id="s-exp-mem")
     await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")
-    redis = Redis.from_url(TEST_REDIS_URL)
-    history = [json.loads(x) for x in await redis.lrange("sp:session:s-exp-mem:history", 0, -1)]
-    await redis.aclose()
+    history = await stored_messages("s-exp-mem")
     assert len(history) == 2
     assert "FAILED: The confirmation request expired" in history[1]["actions"][-1]
 
 
-async def test_graph_rejects_an_approval_that_arrives_after_expiry(make_client):
-    """The confirm node re-checks the expiry itself, so a stale approve cannot slip past the API check."""
+async def test_approval_that_arrives_after_expiry_is_refused_by_the_executor(make_client):
+    """The executor checks the expiry itself, whoever brings the answer."""
     client, app = await make_client(confirmation_ttl_seconds=0)
     turn = await chat(client, ALICE, CHANGE_1001)
-    config = {"configurable": {"thread_id": turn["confirmation"]["thread_id"]}}
-    await app.state.ctx.graph.ainvoke(Command(resume="approve"), config)
+    action_id = turn["confirmation"]["action_id"]
+    action = await app.state.ctx.executor.confirm(action_id, user_id=ALICE, approve=True)
+    assert action["status"] == "expired"
     assert (await fetch_order("ORD-1001"))["address_events"] == 0
+
+
+async def test_resuming_the_graph_is_not_an_approval(make_client):
+    """Only the executor takes answers: resuming the turn by itself changes nothing."""
+    client, app = await make_client()
+    turn = await chat(client, ALICE, CHANGE_1001)
+    config = {"configurable": {"thread_id": turn["confirmation"]["thread_id"]}}
+    with pytest.raises(RuntimeError, match="without an answer"):
+        await app.state.ctx.graph.ainvoke(Command(resume="approve"), config)
+    assert (await fetch_order("ORD-1001"))["address_events"] == 0
+    resp = await confirm(client, ALICE, turn["confirmation"]["thread_id"], "approve")  # still answerable
+    assert resp.status_code == 200 and (await fetch_order("ORD-1001"))["address_events"] == 1
 
 
 async def test_confirmation_within_ttl_still_works(make_client):

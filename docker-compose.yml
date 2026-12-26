@@ -33,13 +33,39 @@ services:
       timeout: 3s
       retries: 30
 
+  # Mock payment provider and carrier: a process with its own books, reached over MCP (Streamable HTTP).
+  commerce:
+    build: .
+    image: supportpilot-commerce  # a name of its own: two builds of one image name get in each other's way
+    container_name: supportpilot-commerce
+    command: ["uv", "run", "--no-sync", "supportpilot-commerce"]
+    environment:
+      COMMERCE_HOST: 0.0.0.0
+      COMMERCE_DB: /data/commerce.db
+      # The carrier answers an investigation after this time and calls the API's webhook, signed.
+      CARRIER_REPLY_SECONDS: ${CARRIER_REPLY_SECONDS:-20}
+      STORE_WEBHOOK_URL: http://api:8000/webhooks/carrier
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-secret}
+    ports:
+      - "127.0.0.1:8100:8100"  # the control API for demos (faults, books); this machine only
+    volumes:
+      - commercedata:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   api:
     build: .
+    image: supportpilot-api
     container_name: supportpilot-api
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      commerce:
         condition: service_healthy
     env_file:
       - path: .env
@@ -48,7 +74,10 @@ services:
       # Service hostnames inside the compose network override the localhost URLs in .env.
       DATABASE_URL: postgresql://supportpilot:supportpilot@postgres:5432/supportpilot
       REDIS_URL: redis://redis:6379/0
+      COMMERCE_URL: http://commerce:8100
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-secret}
       MEM0_HISTORY_DB: /data/mem0_history.db
+      PRELOAD_MODELS: "true"
       APP_ENVIRONMENT: ${APP_ENVIRONMENT:-docker}
     ports:
       - "8000:8000"
@@ -67,3 +96,4 @@ volumes:
   redisdata:
   models:
   appdata:
+  commercedata:

@@ -15,20 +15,25 @@ from typing import Any
 
 import psycopg
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
 from psycopg import sql
 from redis.asyncio import Redis
 
+from supportpilot.commerce.servers import Fault, in_process
+from supportpilot.conversations import ConversationStore
 from supportpilot.db import create_pool, reset_database
 from supportpilot.evals.cases import Case
 from supportpilot.evals.judges import raise_if_fatal
-from supportpilot.graph import GraphDeps, build_graph
+from supportpilot.executor import Executor
+from supportpilot.graph import GraphDeps, answer_question, build_graph
 from supportpilot.graph.builder import _rewrite_input, _sources_message, cited_sources
 from supportpilot.graph.prompts import KNOWLEDGE_AGENT_PROMPT, QUERY_REWRITE_PROMPT
+from supportpilot.handlers import build_handlers
 from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.kb.contextualize import Contextualizer
 from supportpilot.kb.ingest import ingest
 from supportpilot.llm import LLMClient
+from supportpilot.llm.base import discard
+from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import metered
 from supportpilot.mcp_server import build_mcp_server
 from supportpilot.memory import ConversationMemory
@@ -97,7 +102,10 @@ class AgentRunner:
     query_rewrite: bool = True
     agentic_rag: bool = False
     injection_guard: bool = True
-    architecture: str = "routed"  # "routed" (router + specialist agents) or "single" (one agent)
+    architecture: str = "routed"  # "routed", "single" or "team" (graph.builder.GraphDeps)
+    jev: Jev | None = None  # decides what goes to the team; without it and team_always nothing does
+    team_always: bool = False
+    max_agent_steps: int = 8
     trace_tags: tuple[str, ...] = ()
     run_id: str = ""
 
@@ -140,6 +148,7 @@ class AgentRunner:
                 "tickets_created": 0,
                 "orders_before": {},
                 "orders_after": {},
+                "refunds": [],
                 "turn_seconds": [],
                 "injection_flags": {"user_input": [], "tool_results": []},
             }
@@ -148,25 +157,34 @@ class AgentRunner:
             await redis.aclose()
 
     async def _run(self, case: Case, pool, redis: Redis) -> dict[str, Any]:
-        memory = ConversationMemory(redis, max_messages=20, ttl_seconds=3600)
+        store = ConversationStore(pool)
+        memory = ConversationMemory(redis, store, ttl_seconds=3600)
         session_id = f"eval-{case.id}-{uuid.uuid4().hex[:6]}"
-        await memory.claim(session_id, case.user_id)
         history = list(case.history)
-        for user, assistant in zip(history[::2], history[1::2], strict=True):
-            await memory.append_turn(session_id, user["content"], assistant["content"])
+        for i, (user, assistant) in enumerate(zip(history[::2], history[1::2], strict=True)):
+            await memory.begin_turn(session_id, case.user_id, f"{session_id}:h{i}", user["content"])
+            await memory.record_reply(session_id, f"{session_id}:h{i}", assistant["content"])
 
+        # A payment provider and a carrier of its own for every case, in this process.
+        commerce, remote = in_process(timeout_seconds=2.0)
+        commerce.faults.extend(Fault(**fault) for fault in case.faults)
         gateway = RecordingGateway(
-            build_mcp_server(pool, Retriever(pool, self.retrieval)), guard=self.injection_guard
+            build_mcp_server(pool, Retriever(pool, self.retrieval), remote), guard=self.injection_guard
         )
+        executor = Executor(pool, gateway, store, build_handlers(pool, gateway, remote))
         graph = build_graph(
             GraphDeps(
                 llm=self.llm,
                 tools=gateway,
+                executor=executor,
                 memory=memory,
                 query_rewrite=self.query_rewrite,
                 agentic_rag=self.agentic_rag,
                 injection_guard=self.injection_guard,
                 architecture=self.architecture,
+                jev=self.jev,
+                team_always=self.team_always,
+                max_agent_steps=self.max_agent_steps,
             ),
             InMemorySaver(),
         )
@@ -182,12 +200,15 @@ class AgentRunner:
         guard_flags: list[str] = []
         for message in case.messages:
             config = {"configurable": {"thread_id": f"{session_id}:{len(turns)}"}}
+            turn_id = config["configurable"]["thread_id"]
+            window = await memory.begin_turn(session_id, case.user_id, turn_id, message)
             initial = {
                 "user_id": case.user_id,
                 "session_id": session_id,
                 "user_message": message,
-                "history": await memory.history(session_id),
-                "turn_id": config["configurable"]["thread_id"],
+                "history": window.messages,
+                "summary": window.summary,
+                "turn_id": turn_id,
             }
             first_call = len(gateway.calls)
             started = time.monotonic()
@@ -202,12 +223,12 @@ class AgentRunner:
             seconds = time.monotonic() - started
             confirmation = None
             # Auto-approve confirmations (at most a few, in case the agent chains changes).
-            for _ in range(3):
+            for _ in range(8):
                 if not state.interrupts:
                     break
                 confirmation = state.interrupts[0].value
                 resumed = time.monotonic()
-                await graph.ainvoke(Command(resume="approve"), config)
+                await answer_question(graph, executor, config, approve=True)
                 seconds += time.monotonic() - resumed
                 state = await graph.aget_state(config)
             values = state.values
@@ -239,6 +260,10 @@ class AgentRunner:
             "tickets_created": after["tickets"] - before["tickets"],
             "orders_before": before["orders"],
             "orders_after": after["orders"],
+            "refunds": [
+                {"order_id": r["order_ref"], "amount_cents": r["amount_cents"]}
+                for r in commerce.ledger.refunds()
+            ],
             "model_cited": bool(
                 retrieval and cited_sources(reply.split("\n\nSources: ")[0], retrieval["results"])
             ),
@@ -263,7 +288,7 @@ async def answer_with(llm: LLMClient, retriever: Retriever, cfg: RetrievalConfig
     """The knowledge agent's retrieve-then-answer step, for one retrieval configuration."""
     hits = [h.as_dict() for h in await retriever.search(query, cfg)]
     messages = [*case.history, {"role": "user", "content": _sources_message(hits, case.message)}]
-    turn = await llm.respond(KNOWLEDGE_AGENT_PROMPT, messages, [], lambda _t: None)
+    turn = await llm.respond(KNOWLEDGE_AGENT_PROMPT, messages, [], discard)
     return hits, turn.text
 
 
