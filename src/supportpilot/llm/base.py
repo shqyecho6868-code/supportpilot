@@ -8,6 +8,10 @@ INTENTS: tuple[Intent, ...] = ("order", "knowledge", "handoff", "smalltalk", "ou
 TextCallback = Callable[[str], None]
 
 
+def discard(_text: str) -> None:
+    """The ``on_text`` of a call whose text nobody watches: it may be repeated after a break in the middle."""
+
+
 @dataclass
 class LLMTurn:
     """One assistant response, with content blocks in Messages API *param* form."""

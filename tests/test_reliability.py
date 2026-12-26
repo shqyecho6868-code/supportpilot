@@ -10,6 +10,7 @@ import pytest
 from langgraph.types import Command
 
 from supportpilot.llm.anthropic_llm import AnthropicLLM
+from supportpilot.llm.base import discard
 from supportpilot.llm.usage import CallUsage, UsageMeter, metered
 from tests.conftest import ALICE, TEST_DATABASE_URL, chat, confirm, fetch_order, stored_messages
 
@@ -147,6 +148,38 @@ async def test_stream_does_not_fall_back_after_text_was_sent():
         await llm.respond("system", [{"role": "user", "content": "hi"}], [], seen.append)
     assert fake.calls == ["claude-sonnet-5-5"]
     assert seen == ["hello from claude-sonnet-5-5"]
+
+
+@pytest.mark.parametrize("failing", ["main model", "fallback model"])
+async def test_stream_is_not_retried_after_text_was_sent(failing):
+    """Regression: the retry sent the beginning of the reply a second time."""
+    broken = MidStreamError(_status_error(anthropic.InternalServerError, 500))
+    script = {"claude-sonnet-5-5": [broken]}
+    if failing == "fallback model":
+        script = {
+            "claude-sonnet-5-5": [_status_error(anthropic.NotFoundError, 404)],
+            "claude-haiku-5-5": [broken],
+        }
+    llm, fake = _llm(script, max_retries=3)
+    seen: list[str] = []
+    with pytest.raises(anthropic.InternalServerError):
+        await llm.respond("system", [{"role": "user", "content": "hi"}], [], seen.append)
+    assert len(seen) == 1 and fake.calls == list(script)
+
+
+async def test_stream_that_breaks_before_any_text_is_retried():
+    llm, fake = _llm({"claude-sonnet-5-5": [_status_error(anthropic.InternalServerError, 500)]})
+    seen: list[str] = []
+    await llm.respond("system", [{"role": "user", "content": "hi"}], [], seen.append)
+    assert seen == ["hello from claude-sonnet-5-5"] and len(fake.calls) == 2
+
+
+async def test_stream_nobody_watches_is_retried_after_a_break():
+    llm, fake = _llm(
+        {"claude-sonnet-5-5": [MidStreamError(_status_error(anthropic.InternalServerError, 500))]}
+    )
+    turn = await llm.respond("system", [{"role": "user", "content": "hi"}], [], discard)
+    assert turn.text == "hello from claude-sonnet-5-5" and len(fake.calls) == 2
 
 
 async def test_fast_model_has_no_fallback_to_itself():

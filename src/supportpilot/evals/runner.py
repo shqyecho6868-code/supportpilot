@@ -32,6 +32,7 @@ from supportpilot.kb import RetrievalConfig, Retriever
 from supportpilot.kb.contextualize import Contextualizer
 from supportpilot.kb.ingest import ingest
 from supportpilot.llm import LLMClient
+from supportpilot.llm.base import discard
 from supportpilot.llm.jev import Jev
 from supportpilot.llm.usage import metered
 from supportpilot.mcp_server import build_mcp_server
@@ -287,7 +288,7 @@ async def answer_with(llm: LLMClient, retriever: Retriever, cfg: RetrievalConfig
     """The knowledge agent's retrieve-then-answer step, for one retrieval configuration."""
     hits = [h.as_dict() for h in await retriever.search(query, cfg)]
     messages = [*case.history, {"role": "user", "content": _sources_message(hits, case.message)}]
-    turn = await llm.respond(KNOWLEDGE_AGENT_PROMPT, messages, [], lambda _t: None)
+    turn = await llm.respond(KNOWLEDGE_AGENT_PROMPT, messages, [], discard)
     return hits, turn.text
 
 

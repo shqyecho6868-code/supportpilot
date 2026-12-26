@@ -18,6 +18,7 @@ from typing import Any
 
 from supportpilot.guard import neutralize
 from supportpilot.llm import LLMClient
+from supportpilot.llm.base import discard
 from supportpilot.observability import get_tracer
 from supportpilot.tools import CONFIRMATION_REQUIRED, ToolGateway
 
@@ -175,7 +176,7 @@ class Specialist:
         tools = await self._tools.model_tools(names)
         for step in range(self._max_steps):
             turn = await self._llm.respond(
-                prompt, messages, tools, lambda _text: None, name=f"specialist_{report.specialist}", fast=True
+                prompt, messages, tools, discard, name=f"specialist_{report.specialist}", fast=True
             )
             if not turn.tool_uses:
                 report.text = turn.text

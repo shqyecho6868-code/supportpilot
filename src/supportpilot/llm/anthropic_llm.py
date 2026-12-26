@@ -7,8 +7,9 @@ Reliability
   retried with exponential backoff and jitter (``llm_max_retries``). The SDK's own retries are
   turned off so there is exactly one retry policy, and it is visible in logs and traces.
 * If the primary model still fails, or does not exist (404, e.g. a mistyped model name), the
-  call is repeated once on ``fallback_model`` (Haiku). A streamed reply falls back only if no
-  text has reached the customer yet, so a reply is never emitted twice.
+  call is repeated once on ``fallback_model`` (Haiku).
+* A streamed reply is neither retried nor repeated on the fallback model once some of its text has
+  reached the customer, who would see the beginning twice: the turn fails instead.
 * Errors that a retry cannot fix (400, 401, 403) are raised immediately.
 
 Refusals
@@ -32,7 +33,7 @@ from typing import Any, TypeVar
 
 import anthropic
 
-from supportpilot.llm.base import INTENTS, Intent, LLMTurn, TextCallback
+from supportpilot.llm.base import INTENTS, Intent, LLMTurn, TextCallback, discard
 from supportpilot.llm.usage import CallUsage, record
 from supportpilot.observability import get_tracer, preview
 
@@ -172,13 +173,15 @@ class AnthropicLLM:
 
     # -- retry / fallback -------------------------------------------------------------------------
 
-    async def _with_retries(self, name: str, model: str, fn: Callable[[str], Awaitable[T]]) -> T:
+    async def _with_retries(
+        self, name: str, model: str, fn: Callable[[str], Awaitable[T]], can_repeat: Callable[[], bool]
+    ) -> T:
         attempt = 0
         while True:
             try:
                 return await fn(model)
             except Exception as exc:
-                if not _is_transient(exc) or attempt >= self._max_retries:
+                if not _is_transient(exc) or attempt >= self._max_retries or not can_repeat():
                     raise
                 delay = min(self._base_delay * 2**attempt, self._max_delay) * (0.5 + random.random() / 2)
                 attempt += 1
@@ -199,13 +202,13 @@ class AnthropicLLM:
         model: str,
         fn: Callable[[str], Awaitable[T]],
         *,
-        can_fall_back: Callable[[], bool] = lambda: True,
+        can_repeat: Callable[[], bool] = lambda: True,
     ) -> T:
         try:
-            return await self._with_retries(name, model, fn)
+            return await self._with_retries(name, model, fn, can_repeat)
         except Exception as exc:
             fallback = self._fallback if model == self._model else None
-            if fallback is None or not _should_fall_back(exc) or not can_fall_back():
+            if fallback is None or not _should_fall_back(exc) or not can_repeat():
                 raise
             self.fallbacks_used += 1
             log.error(
@@ -216,7 +219,7 @@ class AnthropicLLM:
                 as_type="span",
                 metadata={"from": model, "to": fallback, "error": f"{type(exc).__name__}: {exc}"[:500]},
             ):
-                return await self._with_retries(name, fallback, fn)
+                return await self._with_retries(name, fallback, fn, can_repeat)
 
     def _messages_api(self, model: str, params: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
         """The messages resource to call and the final params: opts into server-side fallback when
@@ -358,7 +361,7 @@ class AnthropicLLM:
 
         def emit(text: str) -> None:
             nonlocal emitted
-            emitted = True
+            emitted = on_text is not discard
             on_text(text)
 
         async def run(model: str):
@@ -391,7 +394,7 @@ class AnthropicLLM:
                 return final
 
         model = self._fast_model if fast else self._model
-        final = await self._call(name, model, run, can_fall_back=lambda: not emitted)
+        final = await self._call(name, model, run, can_repeat=lambda: not emitted)
         if final.stop_reason == "refusal":
             on_text(REFUSAL_REPLY)
             return LLMTurn(content=[{"type": "text", "text": REFUSAL_REPLY}], stop_reason="refusal")
